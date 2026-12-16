@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/atlascraft-export", "crates/atlascraft-cli", "crates/atlascraft-core", "crates/atlascraft-render", "crates/atlascraft-app", "crates/atlascraft-roads", "crates/atlascraft-player"]
+members = ["crates/atlascraft-export", "crates/atlascraft-cli", "crates/atlascraft-core", "crates/atlascraft-render", "crates/atlascraft-app", "crates/atlascraft-roads", "crates/atlascraft-player", "crates/atlascraft-chat"]
 
 [workspace.package]
 version = "0.1.0"

@@ -389,6 +389,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "atlascraft-chat"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "atlascraft-cli"
 version = "0.1.0"
 dependencies = [
