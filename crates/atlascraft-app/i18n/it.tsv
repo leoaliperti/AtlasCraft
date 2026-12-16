@@ -154,8 +154,8 @@
 	The eraser removes	La gomma rimuove
 	rivers	fiumi
 	lakes	laghi
-	Click points or drag a line; Enter, double-click or right-click makes the road, Backspace takes a point back, Esc cancels	Clicca i punti o trascina una linea; Invio, doppio clic o clic destro crea la strada, Backspace toglie un punto, Esc annulla
-	Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels	Clicca i punti o trascina una linea; Invio, doppio clic o clic destro crea il sentiero, Backspace toglie un punto, Esc annulla
+	Click points or drag a line; Enter, double-click or right-click makes the road, Backspace takes a point back, Esc cancels. Click an existing road to edit it, Ctrl+click to start on it	Clicca i punti o trascina una linea; Invio, doppio clic o clic destro crea la strada, Backspace toglie un punto, Esc annulla. Clicca una strada esistente per modificarla, Ctrl+clic per iniziarne una su di essa
+	Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels. Click an existing road to edit it, Ctrl+click to start on it	Clicca i punti o trascina una linea; Invio, doppio clic o clic destro crea il sentiero, Backspace toglie un punto, Esc annulla. Clicca una strada esistente per modificarla, Ctrl+clic per iniziarne una su di essa
 	Lanes	Corsie
 	One-way	Senso unico
 	Sidewalks	Marciapiedi
@@ -174,3 +174,10 @@
 	Roads are too cramped here for proper corners	Qui le strade sono troppo strette per angoli regolari
 	A stretch is too short for the junctions at its ends	Un tratto è troppo corto per gli incroci alle estremità
 	Part of a bridge has no room for a pillar	Parte di un ponte non ha spazio per un pilastro
+	Drag a point or the line to shape the road; click the selected line to add a point; Delete removes, C makes a sharp or smooth corner, Esc lets go	Trascina un punto o la linea per modellare la strada; clicca la linea selezionata per aggiungere un punto; Canc elimina, C fa un angolo netto o una curva morbida, Esc deseleziona
+	Smooth curve	Curva morbida
+	Sharp corner	Angolo a 90°
+	Delete point	Elimina punto
+	Delete stretch	Elimina tratto
+	Could not change the road	Impossibile modificare la strada
+	A stretch of road would be too short or too long	Un tratto di strada risulterebbe troppo corto o troppo lungo

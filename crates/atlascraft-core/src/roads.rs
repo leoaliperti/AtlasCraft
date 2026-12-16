@@ -225,9 +225,13 @@ pub(crate) fn edit(
                 .map(|(id, _)| id.0)
                 .collect();
         }
-        Command::RoadInsertNode { segment, point } => {
+        Command::RoadInsertNode { segment, point, to } => {
             let near = check_position(*point)?;
-            created.nodes = vec![net.insert_node(SegmentId(*segment), near)?.0];
+            let node = net.insert_node(SegmentId(*segment), near)?;
+            if let Some(to) = *to {
+                net.move_node(node, check_position(to)?)?;
+            }
+            created.nodes = vec![node.0];
         }
         Command::RoadMoveNode { node, position } => {
             net.move_node(NodeId(*node), check_position(*position)?)?;

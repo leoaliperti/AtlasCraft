@@ -115,6 +115,9 @@ pub fn explain(translator: &Translator, error: &CommandError) -> String {
             t("Two roads would leave a junction almost on top of each other")
         }
         CommandError::Road(RoadError::Limit(_)) => t("The map cannot hold more roads"),
+        CommandError::Road(RoadError::Invalid("segment length")) => {
+            t("A stretch of road would be too short or too long")
+        }
         CommandError::Road(error) => format!("{}: {error}", t("The road cannot be built")),
         _ => error.to_string(),
     }

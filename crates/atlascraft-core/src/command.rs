@@ -95,6 +95,9 @@ pub enum Command {
     RoadInsertNode {
         segment: u32,
         point: [f64; 2],
+        /// Where the new node is then moved, to shape a curve in the same step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<[f64; 2]>,
     },
     RoadMoveNode {
         node: u32,

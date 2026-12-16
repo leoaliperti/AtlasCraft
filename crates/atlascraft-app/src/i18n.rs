@@ -92,7 +92,8 @@ mod tests {
             .chain(crate::shell::BRUSH_OPTIONS)
             .chain(["Walk", "Fly"])
             .chain(crate::asset_panel::CATEGORIES.map(|(_, name)| name))
-            .chain([crate::view::PAINT_REFUSED, crate::view::OBJECT_REFUSED])
+            .chain([crate::view::PAINT_REFUSED, crate::view::OBJECT_REFUSED, crate::view::ROAD_REFUSED])
+            .chain(["Smooth curve", "Sharp corner", "Delete point", "Delete stretch", "A stretch of road would be too short or too long"])
             .chain([
                 "Density (per 100 m²)",
                 "Minimum spacing",
@@ -121,8 +122,8 @@ mod tests {
                 "Objects",
                 "Click points or drag a line downstream; Enter or double-click makes the river, Backspace takes a point back, Esc cancels",
                 "Click to fill the basin; [ and ] change the water level",
-                "Click points or drag a line; Enter, double-click or right-click makes the road, Backspace takes a point back, Esc cancels",
-                "Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels",
+                "Click points or drag a line; Enter, double-click or right-click makes the road, Backspace takes a point back, Esc cancels. Click an existing road to edit it, Ctrl+click to start on it",
+                "Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels. Click an existing road to edit it, Ctrl+click to start on it",
                 "Lanes",
                 "One-way",
                 "Sidewalks",

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use atlascraft_core::road_model::graph::{CornerStyle, NodeId};
 use atlascraft_core::scatter::SQUARE_SIZE;
 use atlascraft_core::{
     ChunkKey, Command, CommandError, Document, Mode, PaintReport, Shape, Terrain,
@@ -20,6 +21,7 @@ use crate::nature::{Drawing, Kind, Settings, explain};
 use crate::place::Editing;
 use crate::plan::Plan;
 use crate::player_view::Visit;
+use crate::reshape::{self, Element, Press, Reshape};
 use crate::session::{Erase, Session};
 use crate::way::Ghost;
 
@@ -60,6 +62,7 @@ pub struct Options<'a> {
 pub type Refused = (&'static str, CommandError);
 pub const PAINT_REFUSED: &str = "Could not paint";
 pub const OBJECT_REFUSED: &str = "Could not change the object";
+pub const ROAD_REFUSED: &str = "Could not change the road";
 
 /// What the user sees, for an agent.
 pub struct Seen {
@@ -108,6 +111,8 @@ pub struct MapView {
     previewed: BTreeSet<ChunkKey>,
     tool: Option<Kind>,
     drawing: Drawing,
+    /// The roads being edited.
+    reshape: Reshape,
     /// Where the button went down to draw.
     drawn_from: Option<Pos2>,
     preview: Preview,
@@ -159,7 +164,11 @@ impl Preview {
         }
         let start = Instant::now();
         (self.plan, self.road) = match wanted.0.as_slice() {
-            [road @ Command::RoadDraw(_)] => (None, Some(Ghost::new(session.document(), road))),
+            [
+                road @ (Command::RoadDraw(_)
+                | Command::RoadInsertNode { .. }
+                | Command::RoadMoveNode { .. }),
+            ] => (None, Some(Ghost::new(session.document(), road))),
             commands => (Some(Plan::new(session.document(), commands)), None),
         };
         self.made = Some((start, start.elapsed()));
@@ -190,6 +199,7 @@ impl MapView {
             previewed: BTreeSet::new(),
             tool: None,
             drawing: Drawing::default(),
+            reshape: Reshape::default(),
             drawn_from: None,
             preview: Preview::default(),
             roads_previewed: false,
@@ -218,6 +228,7 @@ impl MapView {
     /// Drops whatever is being dragged or turned.
     pub fn cancel_gesture(&mut self) {
         self.drawing.cancel();
+        self.reshape.press = None;
         if self.editing.is_dragging() || self.editing.is_turning() {
             self.editing.cancel();
         }
@@ -256,6 +267,7 @@ impl MapView {
             .unwrap_or(eye);
         self.editing = Editing::default();
         self.drawing.cancel();
+        self.reshape = Reshape::default();
         self.preview.clear();
         let solids = session.document().solids();
         let mut visit = Visit::new(session.terrain(), solids, self.camera, at);
@@ -296,6 +308,7 @@ impl MapView {
         if tool != self.tool {
             self.tool = tool;
             self.drawing.cancel();
+            self.reshape = Reshape::default();
             self.preview.clear();
         }
         let rect = ui.available_rect_before_wrap();
@@ -329,15 +342,27 @@ impl MapView {
         if !blocked {
             result = self.object_keys(ui, session);
         }
+        // Roads are edited with their own tools and the select tool.
+        let roads = !self.editing.is_dragging()
+            && (selecting || matches!(tool, Some(Kind::Road | Kind::Path)));
+        let mut reshaping = false;
+        if roads && !blocked {
+            self.reshape.check(session.document());
+            reshaping = self.road_input(ui, rect, &response, session, options);
+        } else {
+            self.reshape = Reshape::default();
+        }
         let objects = selecting || self.editing.is_dragging();
-        let edited = if objects {
+        let edited = if reshaping {
+            Ok(())
+        } else if objects {
             self.object_input(ui, rect, &response, session, options)
         } else {
             Ok(())
         };
         result = result.and(edited);
         let mut result = result.map_err(|error| (OBJECT_REFUSED, error));
-        if !objects {
+        if !objects && !reshaping {
             let painted = match tool {
                 Some(kind) => self.draw_input(ui, rect, &response, session, kind, options),
                 None => self.paint(ui, rect, &response, session, options),
@@ -374,7 +399,12 @@ impl MapView {
         };
         let ground = self.hover.map(ground_position);
         let drawing = tool.filter(|_| !blocked && !self.editing.is_dragging());
+        let dragged = ground.and_then(|at| self.reshape.drag_command(snapped(at)));
         match drawing {
+            _ if self.reshape.press.is_some_and(|press| press.dragging) => {
+                self.preview
+                    .update(ui.ctx(), session, dragged.into_iter().collect());
+            }
             Some(kind) => {
                 let hover = ground.filter(|_| self.pivot.is_none()).map(snapped);
                 let commands = self
@@ -410,6 +440,7 @@ impl MapView {
         };
         let outline = center
             .filter(|_| self.pivot.is_none() && !selecting && !self.editing.is_dragging())
+            .filter(|_| self.reshape.hover.is_none() && self.reshape.press.is_none())
             .map(|p| BrushOutline {
                 center: [p.x, p.z],
                 radius: radius as f32,
@@ -417,7 +448,20 @@ impl MapView {
                 square,
             });
         self.draw(ui, rect, outline);
-        if let Some(kind) = drawing {
+        if roads {
+            self.draw_roads(ui, rect, session);
+        }
+        let editing_road = self.reshape.press.is_some() || self.reshape.selected.is_some();
+        if editing_road {
+            let mut hint = translator
+                .t("Drag a point or the line to shape the road; click the selected line to add a point; Delete removes, C makes a sharp or smooth corner, Esc lets go")
+                .to_owned();
+            if let Some(shows) = self.road_shows(translator) {
+                hint = format!("{shows}\n{hint}");
+            }
+            show_hint(ui, rect, &hint);
+            self.road_buttons(ui, rect, session, translator);
+        } else if let Some(kind) = drawing {
             if kind.is_line() {
                 self.draw_line(ui, rect, kind, settings, session, ground.map(snapped));
             }
@@ -449,11 +493,18 @@ impl MapView {
 
     /// Whether something is selected or dragged, which Esc lets go of.
     pub fn has_object(&self) -> bool {
-        self.editing.selected().is_some() || self.editing.is_dragging() || self.drawing.is_pending()
+        self.editing.selected().is_some()
+            || self.editing.is_dragging()
+            || self.drawing.is_pending()
+            || self.reshape.selected.is_some()
+            || self.reshape.press.is_some()
     }
 
     /// Drops the drag or the rotation, else the selection.
     pub fn escape(&mut self) {
+        if self.reshape.press.take().is_some() || self.reshape.selected.take().is_some() {
+            return;
+        }
         if self.drawing.is_pending() {
             self.drawing.cancel();
             return;
@@ -490,6 +541,256 @@ impl MapView {
             self.editing.quarter_turn(session)?;
         }
         Ok(())
+    }
+
+    /// Where positions of the map appear in the view.
+    fn projector<'a>(
+        &self,
+        rect: Rect,
+        terrain: &'a Terrain,
+    ) -> impl Fn([f64; 2]) -> Option<Pos2> + use<'a> {
+        let view = self.camera.view_projection(rect.width() / rect.height());
+        move |[x, z]: [f64; 2]| {
+            let (x, z) = (x as f32, z as f32);
+            let y = terrain.height_at(x, z).unwrap_or(0.0).max(0.0) + 0.5;
+            let clip = view * Vec3::new(x, y, z).extend(1.0);
+            (clip.w > 0.0).then(|| {
+                Pos2::new(
+                    rect.center().x + clip.x / clip.w * rect.width() * 0.5,
+                    rect.center().y - clip.y / clip.w * rect.height() * 0.5,
+                )
+            })
+        }
+    }
+
+    /// Selects and reshapes roads with the left button and keys. Returns true when the input
+    /// of this frame belongs to a road, not to drawing or objects.
+    fn road_input(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        response: &egui::Response,
+        session: &mut Session,
+        options: Options<'_>,
+    ) -> bool {
+        // A line being drawn may end on a road; Ctrl starts one there.
+        let free = !self.drawing.is_pending()
+            && !self.editing.is_turning()
+            && !ui.input(|i| i.modifiers.command || i.modifiers.shift);
+        self.reshape.hover = None;
+        if free
+            && self.reshape.press.is_none()
+            && let Some(pos) = response.hover_pos()
+        {
+            self.reshape.hover = self.road_at(rect, pos, session, options.selecting);
+        }
+        let mut taken = self.reshape.press.is_some();
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                } if free
+                    && !modifiers.shift
+                    && !modifiers.command
+                    && rect.contains(pos)
+                    && response.contains_pointer() =>
+                {
+                    let element = self.road_at(rect, pos, session, options.selecting);
+                    let ground = self.pick(rect, pos, session.terrain());
+                    let (Some(element), Some(ground)) = (element, ground) else {
+                        self.reshape.selected = None;
+                        continue;
+                    };
+                    surrender_focus(ui.ctx());
+                    self.editing = Editing::default();
+                    taken = true;
+                    self.reshape.press = Some(Press {
+                        element,
+                        from: pos,
+                        at: ground_position(ground),
+                        dragging: false,
+                        again: self.reshape.selected == Some(element),
+                    });
+                }
+                egui::Event::PointerMoved(pos) => {
+                    if let Some(press) = &mut self.reshape.press {
+                        press.dragging |= press.from.distance(pos) > DRAG_THRESHOLD;
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.reshape.press.is_some() => {
+                    let to = self
+                        .pick(rect, pos, session.terrain())
+                        .filter(|_| rect.contains(pos))
+                        .map(|p| snapped(ground_position(p)));
+                    if let Some(command) = self.reshape.release(to) {
+                        self.change_road(session, &command, options.translator);
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The release can be lost, for example when the window loses the focus.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.reshape.press = None;
+        }
+        if self.reshape.selected.is_some() && !ui.ctx().text_edit_focused() {
+            let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+            if pressed(Key::Delete)
+                && let Some(command) = self.reshape.delete_command()
+            {
+                self.change_road(session, &command, options.translator);
+            }
+            if pressed(Key::C)
+                && let Some((node, corner)) = self.reshape.corner(session.document())
+            {
+                let other = match corner {
+                    CornerStyle::Smooth => CornerStyle::Square,
+                    CornerStyle::Square => CornerStyle::Smooth,
+                };
+                self.change_road(session, &set_corner(node, other), options.translator);
+            }
+        }
+        taken
+    }
+
+    /// The road under the pointer; with the select tool, objects come first.
+    fn road_at(
+        &self,
+        rect: Rect,
+        pos: Pos2,
+        session: &Session,
+        selecting: bool,
+    ) -> Option<Element> {
+        let document = session.document();
+        if selecting
+            && document
+                .pick_object(self.camera.eye, self.ray(rect, pos))
+                .is_some()
+        {
+            return None;
+        }
+        let screen = self.projector(rect, session.terrain());
+        reshape::pick(document.road_network(), &screen, pos)
+    }
+
+    /// Runs one change of a road as one undo step, saying so if it is refused.
+    fn change_road(&mut self, session: &mut Session, command: &Command, translator: &Translator) {
+        self.preview.clear();
+        let old: BTreeSet<_> = session
+            .document()
+            .road_network()
+            .nodes()
+            .map(|(id, _)| id)
+            .collect();
+        if let Err(error) = session.edit(command) {
+            self.note = Some(format!(
+                "{}: {}",
+                translator.t(ROAD_REFUSED),
+                explain(translator, &error)
+            ));
+            return;
+        }
+        // An inserted point is selected, to be moved, squared or taken out again.
+        if let Command::RoadInsertNode { point, to, .. } = command {
+            let [x, z] = to.unwrap_or(*point);
+            let gap = |p: [f64; 2]| (p[0] - x).hypot(p[1] - z);
+            self.reshape.selected = session
+                .document()
+                .road_network()
+                .nodes()
+                .filter(|(id, _)| !old.contains(id))
+                .map(|(id, node)| (id, gap([node.position.x, node.position.z])))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(id, _)| Element::Node(id));
+        }
+        self.reshape.check(session.document());
+        self.reshape.hover = None;
+    }
+
+    /// The centre lines and points of roads, as they are or as a drag would leave them.
+    fn draw_roads(&self, ui: &Ui, rect: Rect, session: &Session) {
+        let previewed = self
+            .preview
+            .road
+            .as_ref()
+            .and_then(|road| road.as_ref().ok())
+            .filter(|_| self.reshape.press.is_some_and(|press| press.dragging))
+            .map(|ghost| &ghost.preview);
+        let network = previewed
+            .and_then(|preview| preview.road_network.as_ref())
+            .unwrap_or(session.document().road_network());
+        let inserted = previewed
+            .and_then(|preview| preview.changes.new_nodes.first())
+            .map(|&id| NodeId(id));
+        let terrain = previewed.map_or(session.terrain(), |preview| &preview.terrain);
+        let screen = self.projector(rect, terrain);
+        self.reshape
+            .paint(&ui.painter_at(rect), network, &screen, inserted);
+    }
+
+    /// Why a drag would be refused, or what it would leave not as asked.
+    fn road_shows(&self, translator: &Translator) -> Option<String> {
+        match &self.preview.road {
+            Some(Err(error)) => Some(explain(translator, error)),
+            Some(Ok(ghost)) => ghost.warning_text(translator),
+            None => None,
+        }
+    }
+
+    /// What can be done with the selected point or stretch, as buttons over the map.
+    fn road_buttons(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        session: &mut Session,
+        translator: &Translator,
+    ) {
+        let Some(selected) = self.reshape.selected else {
+            return;
+        };
+        let corner = self.reshape.corner(session.document());
+        let mut command = None;
+        egui::Area::new(egui::Id::unique("road_edit"))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(rect.center_bottom() - egui::vec2(0.0, 16.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some((node, current)) = corner {
+                            for (style, label) in [
+                                (CornerStyle::Smooth, "Smooth curve"),
+                                (CornerStyle::Square, "Sharp corner"),
+                            ] {
+                                if ui
+                                    .selectable_label(current == style, translator.t(label))
+                                    .clicked()
+                                    && current != style
+                                {
+                                    command = Some(set_corner(node, style));
+                                }
+                            }
+                        }
+                        let label = match selected {
+                            Element::Node(_) => "Delete point",
+                            Element::Segment(_) => "Delete stretch",
+                        };
+                        if ui.button(translator.t(label)).clicked() {
+                            command = self.reshape.delete_command();
+                        }
+                    });
+                });
+            });
+        if let Some(command) = command {
+            self.change_road(session, &command, translator);
+        }
     }
 
     /// Selects, drags and drops objects with the left button.
@@ -716,19 +1017,7 @@ impl MapView {
         session: &Session,
         hover: Option<[f64; 2]>,
     ) {
-        let view = self.camera.view_projection(rect.width() / rect.height());
-        let terrain = session.terrain();
-        let screen = |[x, z]: [f64; 2]| {
-            let (x, z) = (x as f32, z as f32);
-            let y = terrain.height_at(x, z).unwrap_or(0.0).max(0.0) + 0.5;
-            let clip = view * Vec3::new(x, y, z).extend(1.0);
-            (clip.w > 0.0).then(|| {
-                Pos2::new(
-                    rect.center().x + clip.x / clip.w * rect.width() * 0.5,
-                    rect.center().y - clip.y / clip.w * rect.height() * 0.5,
-                )
-            })
-        };
+        let screen = self.projector(rect, session.terrain());
         let points: Vec<Pos2> = self
             .drawing
             .line(kind, settings, hover)
@@ -756,10 +1045,10 @@ impl MapView {
             ),
             Kind::Lake => t("Click to fill the basin; [ and ] change the water level"),
             Kind::Road => t(
-                "Click points or drag a line; Enter, double-click or right-click makes the road, Backspace takes a point back, Esc cancels",
+                "Click points or drag a line; Enter, double-click or right-click makes the road, Backspace takes a point back, Esc cancels. Click an existing road to edit it, Ctrl+click to start on it",
             ),
             Kind::Path => t(
-                "Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels",
+                "Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels. Click an existing road to edit it, Ctrl+click to start on it",
             ),
             Kind::Forest | Kind::Brush => t("Drag to paint; release to confirm, Esc to cancel"),
         };
@@ -916,6 +1205,7 @@ impl MapView {
             self.held = None;
             self.editing = Editing::default();
             self.drawing.cancel();
+            self.reshape = Reshape::default();
             self.preview.clear();
             self.previewed.clear();
         } else if !stale.chunks.is_empty()
@@ -1275,6 +1565,17 @@ fn surrender_focus(context: &egui::Context) {
             m.surrender_focus(focused);
         }
     });
+}
+
+fn set_corner(node: NodeId, corner: CornerStyle) -> Command {
+    Command::RoadSetNode {
+        node: node.0,
+        level: None,
+        elevation: None,
+        corner: Some(corner),
+        sidewalk_left: None,
+        sidewalk_right: None,
+    }
 }
 
 /// `[x, z]` of a point of the map.

@@ -161,6 +161,8 @@ pub struct Preview {
     pub object: Option<Placed>,
     /// For a road command, the meshes of the whole network as it would be.
     pub road_meshes: Option<Meshes>,
+    /// For a road command, the network as it would be.
+    pub road_network: Option<Network>,
     /// For a road command, what would not be as asked.
     pub road_warnings: Vec<RoadWarning>,
 }
@@ -612,6 +614,7 @@ impl Document {
             changes,
             object: None,
             road_meshes: Some(meshes),
+            road_network: Some(network),
             road_warnings: layer.warnings,
         })
     }
@@ -662,6 +665,7 @@ impl Document {
             changes,
             object,
             road_meshes: None,
+            road_network: None,
             road_warnings: Vec::new(),
         })
     }

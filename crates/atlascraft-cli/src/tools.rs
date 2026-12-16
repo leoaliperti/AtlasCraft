@@ -203,6 +203,7 @@ fn road_properties() -> Value {
         "node": {"type": "integer", "minimum": 0, "description": "Node id, from road_list or road_draw."},
         "segment": {"type": "integer", "minimum": 0, "description": "Segment id, from road_list or road_draw."},
         "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "insert_node: [x, z]; the segment is split at its closest point to it."},
+        "to": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "insert_node: optional [x, z] the new node is then moved to, in the same step."},
         "position": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "move_node: new [x, z] of the node."},
         "elevation": {"description": "set_node: \"auto\" (follow the ground, the default) or a fixed height in metres."},
         "corner": {"type": "string", "enum": ["smooth", "square"], "description": "set_node: smooth curves through the node; square makes a sharp corner (90 degrees on a node with two roads)."},

@@ -12,6 +12,7 @@ mod nature;
 mod place;
 mod plan;
 mod player_view;
+mod reshape;
 mod session;
 mod shell;
 mod thumbnail;

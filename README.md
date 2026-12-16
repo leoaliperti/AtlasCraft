@@ -43,6 +43,9 @@ The **Assets** tab lists the library with a search field. Drag an asset onto the
 | Turn freely | Shift+R, then the wheel (click or Shift+R confirms) |
 | Cancel a drag or a turn, deselect | Esc |
 | Delete | Del |
+| Reshape a road or path (Road, Path or Select tool) | Click it, then drag its points or its line; click the selected line to add a point |
+| Sharp corner or smooth curve at the selected road point | `C` |
+| Start a new road on an existing one | Ctrl+click |
 
 Unsaved work is copied to a recovery folder every 30 seconds and offered again after a crash. On Linux the file dialogs need a desktop portal or `zenity`.
 
