@@ -212,6 +212,11 @@ impl MapView {
         self.note.take()
     }
 
+    /// The road, path or point that is selected.
+    pub fn selected_road(&self) -> Option<Element> {
+        self.reshape.selected
+    }
+
     /// The user started to drag an asset out of the library.
     pub fn start_add(&mut self, context: &egui::Context, asset: String) {
         if self.visit.is_none() {
@@ -691,11 +696,7 @@ impl MapView {
             .map(|(id, _)| id)
             .collect();
         if let Err(error) = session.edit(command) {
-            self.note = Some(format!(
-                "{}: {}",
-                translator.t(ROAD_REFUSED),
-                explain(translator, &error)
-            ));
+            self.refuse_road(translator, &error);
             return;
         }
         // An inserted point is selected, to be moved, squared or taken out again.
@@ -713,6 +714,31 @@ impl MapView {
         }
         self.reshape.check(session.document());
         self.reshape.hover = None;
+    }
+
+    /// Runs the commands of one change of the selection as one undo step.
+    pub fn change_selected(
+        &mut self,
+        session: &mut Session,
+        commands: &[Command],
+        translator: &Translator,
+    ) {
+        if commands.is_empty() {
+            return;
+        }
+        self.preview.clear();
+        if let Err(error) = session.edit_all(commands) {
+            self.refuse_road(translator, &error);
+        }
+        self.reshape.check(session.document());
+    }
+
+    fn refuse_road(&mut self, translator: &Translator, error: &CommandError) {
+        self.note = Some(format!(
+            "{}: {}",
+            translator.t(ROAD_REFUSED),
+            explain(translator, error)
+        ));
     }
 
     /// The centre lines and points of roads, as they are or as a drag would leave them.

@@ -13,6 +13,7 @@ mod place;
 mod plan;
 mod player_view;
 mod reshape;
+mod selection_bar;
 mod session;
 mod shell;
 mod thumbnail;

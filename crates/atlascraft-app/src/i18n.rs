@@ -83,6 +83,7 @@ mod tests {
             include_str!("brush_panel.rs"),
             include_str!("nature.rs"),
             include_str!("way.rs"),
+            include_str!("selection_bar.rs"),
         ]
         .into_iter()
         .flat_map(literals);

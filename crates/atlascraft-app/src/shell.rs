@@ -29,6 +29,7 @@ use crate::brush_panel::BrushPanel;
 use crate::files::{Files, Next};
 use crate::i18n::Translator;
 use crate::nature::{self, Kind, Settings, preset_label};
+use crate::selection_bar::SelectionBar;
 use crate::session::{Erase, Session};
 use crate::view::{self, MapView, OBJECT_REFUSED};
 
@@ -121,6 +122,7 @@ pub struct Shell {
     drawing: Option<Kind>,
     settings: Settings,
     erase: Erase,
+    selection_bar: SelectionBar,
     brushes: BrushPanel,
     /// The options bar's flag: new objects may change the ground.
     adapt_terrain: bool,
@@ -164,6 +166,7 @@ impl Shell {
             brush: Brush::default(),
             selecting: false,
             drawing: None,
+            selection_bar: SelectionBar::default(),
             settings: Settings::default(),
             erase: Erase::default(),
             brushes: BrushPanel::default(),
@@ -611,11 +614,20 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
     let side_tab = &mut shell.side_tab;
     let brush = &mut shell.brush;
     let adapt_terrain = &mut shell.adapt_terrain;
+    let selected = shell.view.selected_road();
+    let selection_bar = &mut shell.selection_bar;
+    let document = shell.session.document();
+    let mut changes = Vec::new();
     Bar::new(tool_settings, BarKind::Options)
         .wrap()
         .show(ui, |ui, _| {
             if inside {
                 ui.disable();
+            }
+            // What is selected comes before the settings of new things.
+            if let Some(selected) = selected {
+                changes = selection_bar.show(ui, document, selected, t);
+                return;
             }
             // The settings of the tool in hand, or of placing objects.
             if placing {
@@ -752,6 +764,9 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
                 }
             }
         });
+    shell
+        .view
+        .change_selected(&mut shell.session, &changes, &shell.translator);
     apply_road_settings(ui, shell);
 }
 
@@ -808,7 +823,7 @@ fn map_number(
 }
 
 /// A named slider with a number field.
-fn number(
+pub(crate) fn number(
     ui: &mut Ui,
     name: &str,
     unit: &str,
