@@ -3,8 +3,9 @@
 
 use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use atlascraft_cli::files::Files;
 use atlascraft_cli::link::{APP, TOOL_METHOD, ToolCall};
@@ -27,6 +28,8 @@ use crate::view::MapView;
 /// The app's own setting, kept beside the connection file.
 const SETTINGS_FILE: &str = "settings.json";
 const ALLOW: &str = "allow_agents";
+/// The tool that runs away from the thread that draws, because a big map takes seconds.
+const EXPORT: &str = "map_export";
 /// Longest request line.
 const MAX_LINE: usize = 4 * 1024 * 1024;
 /// The tools that only look, which stay usable while the user is asked something.
@@ -49,13 +52,13 @@ const LOOKING: [&str; 13] = [
 struct Calls;
 
 impl Protocol for Calls {
-    fn summary(&self, method: &str, _: &Value) -> Summary {
+    fn summary(&self, method: &str, params: &Value) -> Summary {
         Summary {
             what: format!("`{method}`"),
             effect: Effect::Changes,
             command: None,
             steps: None,
-            long: false,
+            long: params["name"] == EXPORT,
         }
     }
 
@@ -102,6 +105,48 @@ pub struct Agents {
     pub last_call: Option<String>,
     /// The assets agents can place, read on their first call.
     pub library: Option<Arc<Library>>,
+    pub exports: Exports,
+}
+
+/// The exports that run beside the window, one at a time so that two cannot mix their files.
+#[derive(Default)]
+pub struct Exports {
+    turn: Arc<Mutex<()>>,
+    running: Vec<JoinHandle<()>>,
+}
+
+impl Exports {
+    /// Exports a copy of the map on its own thread, which answers the caller when it is done.
+    fn start(
+        &mut self,
+        document: Document,
+        files: Files,
+        args: Value,
+        reply: Sender<Value>,
+    ) -> Result<(), std::io::Error> {
+        let turn = Arc::clone(&self.turn);
+        let export = std::thread::Builder::new()
+            .name("export".to_owned())
+            .spawn(move || {
+                // It guards nothing that a failed export could leave half changed.
+                let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+                let result = session::export_call(&document, &files, &args);
+                // The client is gone if this fails.
+                let _ = reply.send(json!({"ok": true, "result": result}));
+            })?;
+        self.running.retain(|export| !export.is_finished());
+        self.running.push(export);
+        Ok(())
+    }
+
+    /// Waits for the exports to end, so that closing the window does not cut one short.
+    fn wait(&mut self) {
+        for export in self.running.drain(..) {
+            if export.join().is_err() {
+                log::warn!("an export stopped unexpectedly");
+            }
+        }
+    }
 }
 
 impl Agents {
@@ -128,6 +173,7 @@ impl Agents {
             error: None,
             last_call: None,
             library: None,
+            exports: Exports::default(),
         };
         if allowed {
             agents.apply(true);
@@ -231,6 +277,7 @@ impl Agents {
 
 impl Drop for Agents {
     fn drop(&mut self) {
+        self.exports.wait();
         self.stop();
     }
 }
@@ -311,8 +358,8 @@ impl MapHost for Open<'_> {
     }
 }
 
-/// Runs one request on the open map and answers it. While `busy`, the user is being asked
-/// something about the map, so it is not changed.
+/// Runs one request on the open map and answers it; an export is answered later, by its own
+/// thread. While `busy`, the user is being asked something about the map, so it is not changed.
 pub fn answer(
     request: &ControlRequest,
     session: &mut Session,
@@ -320,6 +367,7 @@ pub fn answer(
     brush: Brush,
     busy: bool,
     library: &mut Option<Arc<Library>>,
+    exports: &mut Exports,
 ) -> Option<String> {
     // Cancelled by the client while it waited.
     if !request.ticket.take() {
@@ -346,13 +394,21 @@ pub fn answer(
             "the user is answering a question in the window; try again in a moment".to_owned(),
         );
     }
+    let library = library.get_or_insert_with(|| Arc::new(Library::builtin(None)));
+    if call.name == EXPORT {
+        session.use_library(library);
+        let document = session.document().clone();
+        return match exports.start(document, files, call.args, request.reply.clone()) {
+            Ok(()) => Some(call.name),
+            Err(error) => refuse(format!("cannot start the export: {error}")),
+        };
+    }
     session.set_agent(true);
     let mut map = Open {
         session,
         view,
         brush,
     };
-    let library = library.get_or_insert_with(|| Arc::new(Library::builtin(None)));
     let result = session::call(&mut map, &files, library, &call.name, &call.args);
     map.session.set_agent(false);
     let _ = request.reply.send(json!({"ok": true, "result": result}));

@@ -261,6 +261,7 @@ impl Shell {
             self.brush,
             busy,
             &mut self.agents.library,
+            &mut self.agents.exports,
         );
         if let Some(name) = called {
             self.agents.last_call = Some(name);

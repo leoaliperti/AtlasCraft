@@ -1,5 +1,5 @@
 //! The Chat tab: a conversation with an agent CLI the user installed and signed in to, Claude
-//! Code or Codex, which edits the open map through `atlascraft-cli mcp`.
+//! Code, Codex or opencode, which edits the open map through `atlascraft-cli mcp`.
 //!
 //! The CLI is only reachable through [`atlascraft_chat`]: its output is read on a thread of the
 //! session, and the interface thread takes the events that have arrived.
@@ -761,6 +761,7 @@ fn show_item(
     let agent = match provider {
         Provider::Claude => "Claude",
         Provider::Codex => "Codex",
+        Provider::OpenCode => "opencode",
     };
     let mut allowed = None;
     match item {

@@ -174,13 +174,45 @@ pub fn call(
     args: &Value,
 ) -> Value {
     map.use_library(library);
-    match (Call {
-        map,
+    tool_result(
+        Call {
+            map,
+            files,
+            library,
+        }
+        .run(name, args),
+    )
+}
+
+/// The MCP tool result of `map_export` on `document`. An export only reads the map, so a window
+/// can run it on a copy, away from the thread that draws.
+pub fn export_call(document: &Document, files: &Files, args: &Value) -> Value {
+    tool_result(parse(args).and_then(|args| export_to_folder(files, document, &args)))
+}
+
+fn export_to_folder(
+    files: &Files,
+    document: &Document,
+    args: &ExportArgs,
+) -> Result<Reply, ToolError> {
+    let (folder, report) = export::to_folder(
         files,
-        library,
-    })
-    .run(name, args)
-    {
+        document,
+        args.format,
+        &args.path,
+        args.tile_size,
+        args.overwrite == Some(true),
+    )?;
+    Ok(Reply::Data(json!({
+        "folder": folder.display().to_string(),
+        "file_count": report.files.len(),
+        "objects": report.objects,
+        "notes": report.notes,
+    })))
+}
+
+fn tool_result(reply: Result<Reply, ToolError>) -> Value {
+    match reply {
         Ok(Reply::Data(data)) => text_result(data.to_string(), false),
         Ok(Reply::Image(png, info)) => image_result(&png, "image/png", info.to_string()),
         Err(error) => text_result(error.to_string(), true),
@@ -423,7 +455,7 @@ impl Call<'_> {
                 Ok(Reply::Data(self.summary()))
             }
             "map_save" => self.save(parse(args)?),
-            "map_export" => self.export(&parse(args)?),
+            "map_export" => export_to_folder(self.files, self.map.document(), &parse(args)?),
             "map_summary" => Ok(Reply::Data(self.summary())),
             "map_heights" => self.heights(&parse(args)?),
             "brush_stroke" => self.brush(args),
@@ -508,23 +540,6 @@ impl Call<'_> {
         let saved = written.display().to_string();
         self.map.saved(written);
         Ok(Reply::Data(json!({"saved": saved})))
-    }
-
-    fn export(&self, args: &ExportArgs) -> Result<Reply, ToolError> {
-        let (folder, report) = export::to_folder(
-            self.files,
-            self.map.document(),
-            args.format,
-            &args.path,
-            args.tile_size,
-            args.overwrite == Some(true),
-        )?;
-        Ok(Reply::Data(json!({
-            "folder": folder.display().to_string(),
-            "file_count": report.files.len(),
-            "objects": report.objects,
-            "notes": report.notes,
-        })))
     }
 
     fn summary(&self) -> Value {

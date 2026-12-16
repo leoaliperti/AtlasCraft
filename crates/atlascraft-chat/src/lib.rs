@@ -3,12 +3,12 @@
 //! AtlasCraft never reads, asks for or stores credentials. Signing in happens in the official
 //! CLI: [`Provider::login_command`] only names the command to run in a terminal.
 //!
-//! A [`ChatSession`] is polled for [`Event`]s. Claude Code and Codex are supported; opencode can
-//! be added as a further [`Provider`].
+//! A [`ChatSession`] is polled for [`Event`]s. Claude Code, Codex and opencode are supported.
 
 mod claude;
 mod codex;
 mod find;
+mod opencode;
 mod process;
 
 use std::ffi::OsString;
@@ -23,6 +23,7 @@ use serde_json::Value;
 pub enum Provider {
     Claude,
     Codex,
+    OpenCode,
 }
 
 /// A model a provider offers.
@@ -34,17 +35,19 @@ pub struct ModelChoice {
 }
 
 impl Provider {
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::OpenCode];
 
     /// The name of the product.
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
             Self::Codex => "Codex",
+            Self::OpenCode => "opencode",
         }
     }
 
-    /// The models to choose from. For Codex this asks the CLI and blocks while it starts.
+    /// The models to choose from. For Codex and opencode this asks the CLI and blocks while it
+    /// starts.
     pub fn models(self, program: &Path, folder: &Path) -> Result<Vec<ModelChoice>, ChatError> {
         match self {
             // Claude Code takes these aliases and has no command that lists them.
@@ -55,6 +58,7 @@ impl Provider {
                 })
                 .into()),
             Self::Codex => codex::models(program, folder),
+            Self::OpenCode => opencode::models(program, folder),
         }
     }
 
@@ -63,6 +67,7 @@ impl Provider {
         match self {
             Self::Claude => find::program("claude"),
             Self::Codex => find::program("codex"),
+            Self::OpenCode => find::program("opencode"),
         }
     }
 
@@ -71,6 +76,7 @@ impl Provider {
         match self {
             Self::Claude => claude::login_command(program),
             Self::Codex => codex::login_command(program),
+            Self::OpenCode => opencode::login_command(program),
         }
     }
 
@@ -80,6 +86,7 @@ impl Provider {
         match self {
             Self::Claude => claude::logged_in(program, folder),
             Self::Codex => codex::logged_in(program, folder),
+            Self::OpenCode => opencode::logged_in(program, folder),
         }
     }
 
@@ -88,6 +95,7 @@ impl Provider {
         match self {
             Self::Claude => Ok(Box::new(claude::Claude::start(options)?)),
             Self::Codex => Ok(Box::new(codex::Codex::start(options)?)),
+            Self::OpenCode => Ok(Box::new(opencode::OpenCode::start(options)?)),
         }
     }
 }
