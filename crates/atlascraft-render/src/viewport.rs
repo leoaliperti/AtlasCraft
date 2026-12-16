@@ -1,23 +1,32 @@
-//! Draws the terrain and the ground grid into an offscreen texture. Nothing is drawn until
-//! the owner asks for it, so an idle viewport costs no GPU time.
+//! Draws the terrain, the sea, the ground grid and the brush outline into an offscreen texture.
+//! Nothing is drawn until the owner asks for it, so an idle viewport costs no GPU time.
 
-use atlascraft_core::{Terrain, terrain};
+use std::collections::{BTreeMap, BTreeSet};
+
+use atlascraft_core::{ChunkKey, Terrain};
 use glam::Vec3;
 use wgpu::util::DeviceExt as _;
 
 use crate::Camera;
+use crate::camera::may_see;
+use crate::mesh::{Vertex, chunk_mesh};
 
 /// Format of the colour texture; the values in it are ready for display.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
-const GRID_HALF_EXTENT: f32 = 1024.0;
+/// Half the side of the grid and sea squares, which follow the camera.
+const GROUND_HALF_EXTENT: f32 = 8192.0;
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct Vertex {
-    position: [f32; 3],
-    normal: [f32; 3],
+/// The outline of the brush, drawn on whatever surface is under it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrushOutline {
+    /// World position `[x, z]` of the centre.
+    pub center: [f32; 2],
+    pub radius: f32,
+    /// Part of the radius that works at full strength, drawn as a second, fainter line.
+    pub hardness: f32,
+    pub square: bool,
 }
 
 #[repr(C)]
@@ -26,7 +35,9 @@ struct FrameUniform {
     view_projection: [[f32; 4]; 4],
     eye: [f32; 4],
     sun: [f32; 4],
-    grid: [f32; 4],
+    brush: [f32; 4],
+    /// Hardness, square, whether there is a brush, whether there is a sea.
+    flags: [f32; 4],
 }
 
 struct Targets {
@@ -36,27 +47,29 @@ struct Targets {
     depth: wgpu::TextureView,
 }
 
-struct Mesh {
+struct ChunkBuffers {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
+    min: Vec3,
+    max: Vec3,
 }
 
 /// GPU state of the viewport.
 pub struct Viewport {
     terrain_pipeline: wgpu::RenderPipeline,
+    sea_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    /// `None` while the map has no cell.
-    mesh: Option<Mesh>,
-    grid_center: [f32; 2],
+    /// One mesh for every chunk that draws a cell.
+    chunks: BTreeMap<ChunkKey, ChunkBuffers>,
     targets: Option<Targets>,
 }
 
 impl Viewport {
-    /// Creates the pipelines and uploads `terrain`.
-    pub fn new(device: &wgpu::Device, terrain: &Terrain) -> Self {
+    /// Creates the pipelines for an empty map.
+    pub fn new(device: &wgpu::Device) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("viewport.wgsl"));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport frame"),
@@ -146,6 +159,14 @@ impl Viewport {
             None,
             true,
         );
+        let sea_pipeline = pipeline(
+            "sea",
+            "sea_vertex",
+            "sea_fragment",
+            &[],
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+        );
         let grid_pipeline = pipeline(
             "grid",
             "grid_vertex",
@@ -155,40 +176,64 @@ impl Viewport {
             false,
         );
 
-        let (vertices, indices) = mesh(terrain);
-        // The grid is centred on the terrain, or on the origin of an empty map.
-        let (low, high) = vertices
-            .iter()
-            .map(|v| Vec3::from(v.position))
-            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), p| {
-                (low.min(p), high.max(p))
-            });
-        let center = match vertices.is_empty() {
-            true => Vec3::ZERO,
-            false => (low + high) * 0.5,
-        };
-        let mesh = (!indices.is_empty()).then(|| Mesh {
-            index_count: indices.len() as u32,
-            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("terrain vertices"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
-            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("terrain indices"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            }),
-        });
         Self {
             terrain_pipeline,
+            sea_pipeline,
             grid_pipeline,
             uniform,
             bind_group,
-            mesh,
-            grid_center: [center.x, center.z],
+            chunks: BTreeMap::new(),
             targets: None,
         }
+    }
+
+    /// Uploads a whole map in place of the previous one.
+    pub fn load(&mut self, device: &wgpu::Device, terrain: &Terrain) {
+        self.chunks.clear();
+        let keys = terrain.chunks().map(|(key, _)| key).collect();
+        self.update(device, terrain, &keys);
+    }
+
+    /// Uploads the chunks named in `stale` again, as [`atlascraft_core::Changes::remesh`] names
+    /// them; the others stay as they are.
+    pub fn update(&mut self, device: &wgpu::Device, terrain: &Terrain, stale: &BTreeSet<ChunkKey>) {
+        for &key in stale {
+            let Some(mesh) = chunk_mesh(terrain, key) else {
+                self.chunks.remove(&key);
+                continue;
+            };
+            let buffer = |label, contents, usage| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(label),
+                    contents,
+                    usage,
+                })
+            };
+            let buffers = ChunkBuffers {
+                vertices: buffer(
+                    "chunk vertices",
+                    bytemuck::cast_slice(&mesh.vertices),
+                    wgpu::BufferUsages::VERTEX,
+                ),
+                indices: buffer(
+                    "chunk indices",
+                    bytemuck::cast_slice(&mesh.indices),
+                    wgpu::BufferUsages::INDEX,
+                ),
+                index_count: mesh.indices.len() as u32,
+                min: mesh.min,
+                max: mesh.max,
+            };
+            self.chunks.insert(key, buffers);
+        }
+    }
+
+    /// The box around everything drawn of the map, or `None` while it has no cell.
+    pub fn bounds(&self) -> Option<(Vec3, Vec3)> {
+        self.chunks
+            .values()
+            .map(|chunk| (chunk.min, chunk.max))
+            .reduce(|(min, max), (low, high)| (min.min(low), max.max(high)))
     }
 
     /// Changes the size of the picture in pixels. Returns the new colour view when the texture
@@ -233,17 +278,38 @@ impl Viewport {
     }
 
     /// Draws the scene as `camera` sees it. Does nothing before the first [`Viewport::resize`].
-    pub fn render(&self, device: &wgpu::Device, queue: &wgpu::Queue, camera: &Camera) {
+    pub fn render(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        camera: &Camera,
+        brush: Option<BrushOutline>,
+    ) {
         let Some(targets) = &self.targets else {
             return;
         };
         let aspect = targets.size[0] as f32 / targets.size[1] as f32;
         let sun = Vec3::new(-0.45, 0.7, 0.35).normalize();
+        let view_projection = camera.view_projection(aspect);
+        let sea = !self.chunks.is_empty();
+        let outline = brush.unwrap_or(BrushOutline {
+            center: [0.0, 0.0],
+            radius: 1.0,
+            hardness: 0.0,
+            square: false,
+        });
+        let flag = |on| f32::from(u8::from(on));
         let uniform = FrameUniform {
-            view_projection: camera.view_projection(aspect).to_cols_array_2d(),
+            view_projection: view_projection.to_cols_array_2d(),
             eye: camera.eye.extend(1.0).to_array(),
-            sun: sun.extend(GRID_HALF_EXTENT).to_array(),
-            grid: [self.grid_center[0], self.grid_center[1], 0.0, 0.0],
+            sun: sun.extend(GROUND_HALF_EXTENT).to_array(),
+            brush: [outline.center[0], outline.center[1], outline.radius, 0.0],
+            flags: [
+                outline.hardness,
+                flag(outline.square),
+                flag(brush.is_some()),
+                flag(sea),
+            ],
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -279,50 +345,24 @@ impl Viewport {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
-            if let Some(mesh) = &self.mesh {
-                pass.set_pipeline(&self.terrain_pipeline);
-                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            pass.set_pipeline(&self.terrain_pipeline);
+            for chunk in self
+                .chunks
+                .values()
+                .filter(|chunk| may_see(view_projection, chunk.min, chunk.max))
+            {
+                pass.set_vertex_buffer(0, chunk.vertices.slice(..));
+                pass.set_index_buffer(chunk.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..chunk.index_count, 0, 0..1);
             }
-            // The grid is transparent, so it goes after everything opaque.
+            // The sea and the grid are transparent, so they go after everything opaque.
+            if sea {
+                pass.set_pipeline(&self.sea_pipeline);
+                pass.draw(0..6, 0..1);
+            }
             pass.set_pipeline(&self.grid_pipeline);
             pass.draw(0..6, 0..1);
         }
         queue.submit([encoder.finish()]);
     }
-}
-
-/// Two triangles for every existing cell; corners are shared within a chunk.
-fn mesh(terrain: &Terrain) -> (Vec<Vertex>, Vec<u32>) {
-    const CELLS: i32 = terrain::CHUNK_SAMPLES;
-    const SIDE: i32 = CELLS + 1;
-    let size = terrain.cell_size();
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    for ((key_x, key_z), _) in terrain.chunks() {
-        let mut shared = vec![None; (SIDE * SIDE) as usize];
-        for z in 0..CELLS {
-            for x in 0..CELLS {
-                let (ix, iz) = (key_x * CELLS + x, key_z * CELLS + z);
-                let Some([h00, h10, h01, h11]) = terrain.cell(ix, iz) else {
-                    continue;
-                };
-                let corners = [(0, 0, h00), (1, 0, h10), (0, 1, h01), (1, 1, h11)];
-                let [a, b, c, d] = corners.map(|(dx, dz, height)| {
-                    let slot = &mut shared[((z + dz) * SIDE + x + dx) as usize];
-                    *slot.get_or_insert_with(|| {
-                        let (ix, iz) = (ix + dx, iz + dz);
-                        vertices.push(Vertex {
-                            position: [ix as f32 * size, height, iz as f32 * size],
-                            normal: terrain.normal(ix, iz).to_array(),
-                        });
-                        vertices.len() as u32 - 1
-                    })
-                });
-                indices.extend([a, c, b, b, c, d]);
-            }
-        }
-    }
-    (vertices, indices)
 }

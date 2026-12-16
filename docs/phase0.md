@@ -12,8 +12,8 @@ and the Unity and Unreal import) are **not done**.
 | `atlascraft-render` | orbit camera, offscreen viewport (terrain, ground grid, 4x MSAA, reversed depth) |
 | `atlascraft-app` | craft-ui shell, translations, viewport input, screenshot mode |
 
-All tools, brush options, chat and assets are shown disabled. Nothing edits the map yet, so there
-are no commands or undo in `core` yet.
+This table and the measurements below describe the application before terrain editing (phase 1)
+was added; chat, assets and the water, forest and road tools are still shown disabled.
 
 ## Craft libraries
 

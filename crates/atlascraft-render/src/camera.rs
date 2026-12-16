@@ -76,6 +76,20 @@ impl Camera {
     }
 }
 
+/// Whether any part of the box `min..max` can appear in the picture of `view_projection`. It may
+/// say yes for a box just outside a corner, never no for a visible one.
+pub fn may_see(view_projection: Mat4, min: Vec3, max: Vec3) -> bool {
+    let [x, y, z, w] = [0, 1, 2, 3].map(|i| view_projection.row(i));
+    // Left, right, bottom, top and near; there is no far plane.
+    [w + x, w - x, w + y, w - y, w - z]
+        .into_iter()
+        .all(|plane| {
+            // The corner of the box furthest towards the inside of the plane.
+            let corner = Vec3::select(plane.truncate().cmpge(Vec3::ZERO), max, min);
+            plane.dot(corner.extend(1.0)) >= 0.0
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +108,18 @@ mod tests {
         camera.zoom(pivot, 0.5);
         assert!(screen(&camera, pivot).distance(cursor) < 1e-3);
         assert!((camera.eye.distance(pivot) - 45.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn only_boxes_in_front_of_the_camera_are_drawn() {
+        let camera = Camera::looking_at(Vec3::ZERO, 0.0, -0.7, 100.0);
+        let view = camera.view_projection(1.6);
+        let seen = |center: Vec3| may_see(view, center - 8.0, center + 8.0);
+        assert!(seen(Vec3::ZERO));
+        assert!(!seen(Vec3::new(1000.0, 0.0, 0.0)));
+        assert!(!seen(Vec3::new(0.0, 0.0, 600.0)));
+        // A box that only reaches into the picture is drawn.
+        assert!(may_see(view, Vec3::splat(-5000.0), Vec3::splat(5000.0)));
     }
 
     #[test]

@@ -167,24 +167,34 @@ impl Terrain {
 
     /// Smooth surface normal at a sample; void neighbours are ignored.
     pub fn normal(&self, ix: i32, iz: i32) -> Vec3 {
-        let Some(here) = self.sample(ix, iz) else {
-            return Vec3::Y;
-        };
-        let slope = |low: Option<f32>, high: Option<f32>| {
-            let cells = u8::from(low.is_some()) + u8::from(high.is_some());
-            if cells == 0 {
-                return 0.0;
-            }
-            (high.unwrap_or(here) - low.unwrap_or(here)) / (f32::from(cells) * self.cell_size)
-        };
-        let dx = slope(
-            self.sample(ix.saturating_sub(1), iz),
-            self.sample(ix.saturating_add(1), iz),
-        );
-        let dz = slope(
-            self.sample(ix, iz.saturating_sub(1)),
-            self.sample(ix, iz.saturating_add(1)),
-        );
-        Vec3::new(-dx, 1.0, -dz).normalize()
+        normal_from(|x, z| self.sample(x, z), ix, iz, self.cell_size)
     }
+}
+
+/// [`Terrain::normal`] for heights read through `sample`, so that a mesher can use its own copy.
+pub fn normal_from(
+    sample: impl Fn(i32, i32) -> Option<f32>,
+    ix: i32,
+    iz: i32,
+    cell_size: f32,
+) -> Vec3 {
+    let Some(here) = sample(ix, iz) else {
+        return Vec3::Y;
+    };
+    let slope = |low: Option<f32>, high: Option<f32>| {
+        let cells = u8::from(low.is_some()) + u8::from(high.is_some());
+        if cells == 0 {
+            return 0.0;
+        }
+        (high.unwrap_or(here) - low.unwrap_or(here)) / (f32::from(cells) * cell_size)
+    };
+    let dx = slope(
+        sample(ix.saturating_sub(1), iz),
+        sample(ix.saturating_add(1), iz),
+    );
+    let dz = slope(
+        sample(ix, iz.saturating_sub(1)),
+        sample(ix, iz.saturating_add(1)),
+    );
+    Vec3::new(-dx, 1.0, -dz).normalize()
 }

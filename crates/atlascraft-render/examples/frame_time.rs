@@ -27,14 +27,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
 
-    let mut viewport = Viewport::new(&device, &demo::hills(128, 7));
+    let mut viewport = Viewport::new(&device);
+    viewport.load(&device, &demo::hills(128, 7));
     viewport.resize(&device, [width, height]);
     let target = Vec3::new(64.0, 0.0, 64.0);
     let mut times = Vec::with_capacity(FRAMES);
     for i in 0..FRAMES {
         let camera = Camera::looking_at(target, i as f32 * 0.02, -0.6, 170.0);
         let start = Instant::now();
-        viewport.render(&device, &queue, &camera);
+        viewport.render(&device, &queue, &camera, None);
         device.poll(wgpu::PollType::wait_indefinitely())?;
         times.push(start.elapsed().as_secs_f64() * 1000.0);
     }

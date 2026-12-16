@@ -1,8 +1,11 @@
 //! AtlasCraft desktop application.
 
 mod app;
+mod brush;
 mod cli;
+mod files;
 mod i18n;
+mod session;
 mod shell;
 mod view;
 

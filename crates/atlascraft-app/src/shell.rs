@@ -1,46 +1,64 @@
-//! The window layout: options bar, tool rail, viewport, side panel and status bar.
+//! The window layout: options bar, tool rail, viewport, side panel and status bar, and the
+//! keyboard shortcuts.
 
+use std::path::PathBuf;
+
+use atlascraft_core::{Document, Mode, Shape, demo};
 use craft::behavior::IconId;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Text};
+use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{AppShell, Slot, SlotSize};
 use craft::ui::text::TextField;
-use eframe::egui::{self, Ui};
+use craft::ui::value_drag::SliderScale;
+use eframe::egui::{self, Key, Modifiers, Ui};
 use eframe::egui_wgpu::RenderState;
 
+use crate::brush::{Brush, SIZE_RANGE};
+use crate::files::{Files, Next};
 use crate::i18n::Translator;
+use crate::session::Session;
 use crate::view::MapView;
+
+/// Cells along a side of the demonstration terrain.
+const DEMO_CELLS: i32 = 128;
 
 /// A tool of the left rail.
 pub struct Tool {
     pub name: &'static str,
     icon: &'static str,
+    /// What the tool paints with and its keyboard shortcut; `None` while it does not work.
+    brush: Option<(Mode, Key)>,
 }
 
-const fn tool(name: &'static str, icon: &'static str) -> Tool {
-    Tool { name, icon }
+const fn tool(name: &'static str, icon: &'static str, brush: Option<(Mode, Key)>) -> Tool {
+    Tool { name, icon, brush }
 }
 
-/// The tools of the plan. None of them works yet.
+/// The tools of the plan.
 pub const TOOLS: [Tool; 11] = [
-    tool("Raise", "arrow_up"),
-    tool("Lower", "arrow_down"),
-    tool("Smooth", "curve_smooth"),
-    tool("Flatten", "align_edge_bottom"),
-    tool("River", "spline"),
-    tool("Lake", "droplet"),
-    tool("Forest", "sparkles"),
-    tool("Road", "route_straight"),
-    tool("Path", "route_curved"),
-    tool("Eraser", "eraser"),
-    tool("Programmable brush", "brush"),
+    tool("Raise", "arrow_up", Some((Mode::Raise, Key::Num1))),
+    tool("Lower", "arrow_down", Some((Mode::Lower, Key::Num2))),
+    tool("Smooth", "curve_smooth", Some((Mode::Smooth, Key::Num3))),
+    tool(
+        "Flatten",
+        "align_edge_bottom",
+        Some((Mode::Flatten, Key::Num4)),
+    ),
+    tool("River", "spline", None),
+    tool("Lake", "droplet", None),
+    tool("Forest", "sparkles", None),
+    tool("Road", "route_straight", None),
+    tool("Path", "route_curved", None),
+    tool("Eraser", "eraser", Some((Mode::Erase, Key::Num5))),
+    tool("Programmable brush", "brush", None),
 ];
 
-/// The brush settings of the options bar. None of them works yet.
+/// The brush settings of the options bar.
 pub const BRUSH_OPTIONS: [&str; 4] = ["Size", "Hardness", "Shape", "Strength"];
 
 /// Width of the side panel.
@@ -52,24 +70,62 @@ enum SideTab {
     Assets,
 }
 
+/// What a button or a shortcut asks for.
+#[derive(Clone, Copy)]
+enum Action {
+    File(Next),
+    Save,
+    SaveAs,
+    Undo,
+    Redo,
+}
+
 pub struct Shell {
     pub translator: Translator,
     side_tab: SideTab,
     view: MapView,
+    session: Session,
+    files: Files,
+    brush: Brush,
+    title: String,
 }
 
 impl Shell {
-    pub fn new(render_state: RenderState, translator: Translator) -> Self {
+    pub fn new(
+        render_state: RenderState,
+        translator: Translator,
+        context: &egui::Context,
+        demo: bool,
+        recovery_dir: Option<PathBuf>,
+    ) -> Self {
+        let document = if demo {
+            demo::document(DEMO_CELLS, 7)
+        } else {
+            Document::default()
+        };
+        let files = Files::new(context, recovery_dir, &translator);
         Self {
             translator,
             side_tab: SideTab::Chat,
             view: MapView::new(render_state),
+            session: Session::new(document),
+            files,
+            brush: Brush::default(),
+            title: String::new(),
         }
     }
 
+    /// Whether the window may close now; if not, the question about unsaved changes opens.
+    pub fn may_close(&mut self) -> bool {
+        self.files.may_close(&mut self.session)
+    }
+
     /// Draws the window. Returns true when the user picked another language.
-    pub fn show(&mut self, ui: &mut Ui) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, window: &eframe::Frame) -> bool {
         let before = self.translator.lang();
+        if !self.files.busy() {
+            self.shortcuts(ui.ctx());
+        }
         AppShell::new(WindowKey::main())
             .options_bar(
                 true,
@@ -79,7 +135,7 @@ impl Shell {
             .start(
                 Slot::new("tools"),
                 |_| None,
-                |ui, _, shell: &mut Shell| tool_rail(ui, &shell.translator),
+                |ui, _, shell: &mut Shell| tool_rail(ui, shell),
             )
             .end(
                 Slot::new("side").size(SlotSize::Content),
@@ -91,9 +147,123 @@ impl Shell {
                 |_| None,
                 |ui, _, shell: &mut Shell| status_bar(ui, shell),
             )
-            .body(|ui, _, shell: &mut Shell| shell.view.show(ui))
+            .body(|ui, _, shell: &mut Shell| {
+                let blocked = shell.files.busy();
+                let before = shell.session.revision();
+                let painted = shell
+                    .view
+                    .show(ui, &mut shell.session, shell.brush, blocked);
+                // The message was about the map as it was.
+                if shell.session.revision() != before {
+                    shell.files.message = None;
+                }
+                if let Err(error) = painted {
+                    let refused = shell.translator.t("Could not paint");
+                    shell.files.message = Some(format!("{refused}: {error}"));
+                }
+            })
             .show(ui, self);
+        self.files
+            .show(ui, window, &mut self.session, &self.translator);
+        self.update_title(ui.ctx());
         before != self.translator.lang()
+    }
+
+    fn run(&mut self, action: Action, context: &egui::Context) {
+        let Self {
+            files,
+            session,
+            translator,
+            ..
+        } = self;
+        if files.busy() {
+            return;
+        }
+        match action {
+            Action::File(next) => files.request(next, session, context, translator),
+            Action::Save => files.save(session, None, context, translator),
+            Action::SaveAs => files.save_as(session, None, translator),
+            // An empty history is not worth a message.
+            Action::Undo => {
+                if session.undo().is_ok() {
+                    files.message = None;
+                }
+            }
+            Action::Redo => {
+                if session.redo().is_ok() {
+                    files.message = None;
+                }
+            }
+        }
+        context.request_repaint();
+    }
+
+    fn shortcuts(&mut self, context: &egui::Context) {
+        let typing = context.text_edit_focused();
+        let pressed =
+            |modifiers: Modifiers, key| context.input_mut(|i| i.consume_key(modifiers, key));
+        let command = Modifiers::COMMAND;
+        let shifted = Modifiers::COMMAND | Modifiers::SHIFT;
+        // A shortcut without Shift also matches with it, so the shifted ones come first.
+        let mut actions = Vec::new();
+        for (modifiers, key, action) in [
+            (command, Key::N, Action::File(Next::New)),
+            (command, Key::O, Action::File(Next::Open)),
+            (shifted, Key::S, Action::SaveAs),
+            (command, Key::S, Action::Save),
+        ] {
+            if pressed(modifiers, key) {
+                actions.push(action);
+            }
+        }
+        // While typing, these keys belong to the text field.
+        if !typing {
+            for (modifiers, key, action) in [
+                (shifted, Key::Z, Action::Redo),
+                (command, Key::Z, Action::Undo),
+                (command, Key::Y, Action::Redo),
+            ] {
+                if pressed(modifiers, key) {
+                    actions.push(action);
+                }
+            }
+            for (mode, key) in TOOLS.iter().filter_map(|tool| tool.brush) {
+                if pressed(Modifiers::NONE, key) {
+                    self.brush.mode = mode;
+                }
+            }
+            if pressed(Modifiers::NONE, Key::OpenBracket) {
+                self.brush.resize(false);
+            }
+            if pressed(Modifiers::NONE, Key::CloseBracket) {
+                self.brush.resize(true);
+            }
+        }
+        for action in actions {
+            self.run(action, context);
+        }
+    }
+
+    fn file_name(&self) -> String {
+        let name = self.session.path().and_then(|p| p.file_name()).map_or_else(
+            || self.translator.t("Untitled map").to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        if self.session.is_dirty() {
+            format!("{name} *")
+        } else {
+            name
+        }
+    }
+
+    fn update_title(&mut self, context: &egui::Context) {
+        let title = format!("{} — AtlasCraft", self.file_name());
+        if title != self.title {
+            context.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+            // The status bar shows the name too and was laid out before the change.
+            context.request_repaint();
+        }
     }
 }
 
@@ -106,45 +276,123 @@ fn unavailable(translator: &Translator, name: &str) -> String {
 }
 
 fn options_bar(ui: &mut Ui, shell: &mut Shell) {
-    let Shell { translator, .. } = shell;
-    let languages = translator.languages();
+    let languages = shell.translator.languages();
     let entries: Vec<_> = languages
         .iter()
         .map(|(lang, name)| Entry::new(*lang, name.clone()))
         .collect();
-    let mut lang = translator.lang();
-    let label = translator.t("Options").to_owned();
-    let language = translator.t("Language").to_owned();
+    let mut lang = shell.translator.lang();
+    let t = &shell.translator;
+    let label = t.t("Options").to_owned();
+    let language = t.t("Language").to_owned();
+    let shapes = [
+        Entry::new(Shape::Circle, t.t("Circle").to_owned()),
+        Entry::new(Shape::Square, t.t("Square").to_owned()),
+    ];
+    let commands = [
+        ("new_file", t.t("New (Ctrl+N)"), Action::File(Next::New)),
+        (
+            "folder_open",
+            t.t("Open (Ctrl+O)"),
+            Action::File(Next::Open),
+        ),
+        ("save", t.t("Save (Ctrl+S)"), Action::Save),
+        ("undo", t.t("Undo (Ctrl+Z)"), Action::Undo),
+        ("redo", t.t("Redo (Ctrl+Y)"), Action::Redo),
+    ]
+    .map(|(icon, name, action)| (icon, name.to_owned(), action));
+    let [size, hardness, shape, strength] = BRUSH_OPTIONS.map(|name| t.t(name).to_owned());
+    let brush = &mut shell.brush;
+    let mut clicked = None;
     Bar::new(label, BarKind::Options)
         .trailing(|ui, _| {
             Segmented::new(language.clone(), Bind::bound(&mut lang), &entries).show(ui);
         })
         .show(ui, |ui, _| {
-            for name in BRUSH_OPTIONS {
-                Button::new(translator.t(name).to_owned())
-                    .enabled(false)
-                    .tooltip(unavailable(translator, name))
+            for (icon, name, action) in &commands {
+                let button = IconButton::new(IconId::new(icon))
+                    .label(name.clone())
+                    .tooltip(name.clone())
                     .show(ui);
+                if button.clicked() {
+                    clicked = Some(*action);
+                }
             }
             Divider::vertical().show(ui);
-            Text::new(
-                translator
-                    .t("Brush tools are not available yet.")
-                    .to_owned(),
-            )
-            .show(ui);
+            number(
+                ui,
+                &size,
+                "m",
+                &mut brush.size,
+                SIZE_RANGE,
+                SliderScale::Log,
+            );
+            number(
+                ui,
+                &hardness,
+                "%",
+                &mut brush.hardness,
+                (0.0, 100.0),
+                SliderScale::Linear,
+            );
+            Segmented::new(shape.clone(), Bind::bound(&mut brush.shape), &shapes).show(ui);
+            number(
+                ui,
+                &strength,
+                "%",
+                &mut brush.strength,
+                (1.0, 100.0),
+                SliderScale::Linear,
+            );
         });
-    translator.set_lang(lang);
+    shell.translator.set_lang(lang);
+    if let Some(action) = clicked {
+        shell.run(action, ui.ctx());
+    }
 }
 
-fn tool_rail(ui: &mut Ui, translator: &Translator) {
+/// A named slider with a number field.
+fn number(
+    ui: &mut Ui,
+    name: &str,
+    unit: &str,
+    value: &mut f64,
+    (min, max): (f64, f64),
+    scale: SliderScale,
+) {
+    Text::new(name.to_owned()).show(ui);
+    SliderField::new(name.to_owned(), Bind::bound(value), min..=max)
+        .layout(SliderFieldLayout::Inline)
+        .short(true)
+        .field_sizing(Sizing::Content)
+        .scale(scale)
+        .step(1.0)
+        .unit(unit.to_owned())
+        .show(ui);
+}
+
+fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
+    let Shell {
+        translator, brush, ..
+    } = shell;
     ui.vertical_centered(|ui| {
         for tool in &TOOLS {
-            IconButton::new(IconId::new(tool.icon))
-                .label(translator.t(tool.name).to_owned())
-                .tooltip(unavailable(translator, tool.name))
-                .enabled(false)
+            let name = translator.t(tool.name).to_owned();
+            let button = IconButton::new(IconId::new(tool.icon)).label(name.clone());
+            let Some((mode, key)) = tool.brush else {
+                button
+                    .tooltip(unavailable(translator, tool.name))
+                    .enabled(false)
+                    .show(ui);
+                continue;
+            };
+            let response = button
+                .tooltip(format!("{name} ({})", key.name()))
+                .selected(brush.mode == mode)
                 .show(ui);
+            if response.clicked() {
+                brush.mode = mode;
+            }
         }
     });
 }
@@ -213,11 +461,13 @@ fn assets(ui: &mut Ui, translator: &Translator) {
 }
 
 fn status_bar(ui: &mut Ui, shell: &mut Shell) {
-    let Shell {
-        translator, view, ..
-    } = shell;
-    let items = view.status(translator);
-    Bar::new(translator.t("Status").to_owned(), BarKind::Status).show(ui, |ui, _| {
+    let mut items = shell.view.status(&shell.translator);
+    items.insert(0, shell.file_name());
+    if let Some(message) = &shell.files.message {
+        items.insert(1, message.clone());
+    }
+    let label = shell.translator.t("Status").to_owned();
+    Bar::new(label, BarKind::Status).show(ui, |ui, _| {
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 Divider::vertical().show(ui);

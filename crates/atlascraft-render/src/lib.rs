@@ -1,7 +1,8 @@
-//! 3D viewport of AtlasCraft on wgpu: the camera and the offscreen renderer.
+//! 3D viewport of AtlasCraft on wgpu: the camera, the meshes and the offscreen renderer.
 
 pub mod camera;
+pub mod mesh;
 pub mod viewport;
 
 pub use camera::Camera;
-pub use viewport::Viewport;
+pub use viewport::{BrushOutline, Viewport};

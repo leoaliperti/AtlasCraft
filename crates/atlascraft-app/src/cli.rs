@@ -2,12 +2,14 @@
 
 use std::path::PathBuf;
 
-pub const USAGE: &str = "usage: atlascraft-app [--lang en|it] [--screenshot <file.png>]";
+pub const USAGE: &str = "usage: atlascraft-app [--lang en|it] [--screenshot <file.png>] [--demo]";
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Options {
     /// Save a picture of the window to this file once it has settled, then exit.
     pub screenshot: Option<PathBuf>,
+    /// Start with generated hills instead of an empty map.
+    pub demo: bool,
     /// Interface language; the system language when absent.
     pub lang: Option<String>,
 }
@@ -29,6 +31,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         match arg.as_str() {
             "--screenshot" => options.screenshot = Some(value()?.into()),
             "--lang" => options.lang = Some(value()?),
+            "--demo" => options.demo = true,
             "-h" | "--help" => return Ok(Command::Help),
             _ => return Err(format!("unknown argument {arg}\n{USAGE}")),
         }

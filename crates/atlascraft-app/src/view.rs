@@ -1,64 +1,139 @@
-//! The central 3D view: input, camera and the picture of the map.
+//! The central 3D view: input, camera, painting and the picture of the map.
 
 use std::time::Instant;
 
-use atlascraft_core::{Terrain, demo};
-use atlascraft_render::{Camera, Viewport};
+use atlascraft_core::{CommandError, Shape, Terrain};
+use atlascraft_render::{BrushOutline, Camera, Viewport};
 use eframe::egui::{self, Key, PointerButton, Pos2, Rect, Sense, Ui};
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
 use glam::{Vec2, Vec3};
 
+use crate::brush::Brush;
 use crate::i18n::Translator;
+use crate::session::Session;
 
 /// Radians of orbit per point of pointer movement.
 const ORBIT_SPEED: f32 = 0.006;
 /// Zoom strength per point of wheel movement.
 const ZOOM_SPEED: f32 = 0.002;
 const PICK_DISTANCE: f32 = 4000.0;
-/// Side of the demonstration terrain in cells of 1 m.
-const DEMO_CELLS: i32 = 128;
+const START_DISTANCE: f32 = 175.0;
+
+/// What the picture on screen was drawn from.
+type Drawn = (Camera, Option<BrushOutline>);
 
 pub struct MapView {
     render_state: RenderState,
-    terrain: Terrain,
     viewport: Viewport,
     camera: Camera,
-    drawn: Option<Camera>,
+    drawn: Option<Drawn>,
     texture: Option<egui::TextureId>,
     /// The point the current orbit drag turns around.
     pivot: Option<Vec3>,
+    /// The map as it was when the brush went down. The pointer is placed on it, so that terrain
+    /// rising under a still pointer does not drag the stroke towards the camera.
+    held: Option<Terrain>,
     hover: Option<Vec3>,
+    /// Surface height under the pointer.
+    height: Option<f32>,
     draw_ms: f64,
 }
 
 impl MapView {
     pub fn new(render_state: RenderState) -> Self {
-        let terrain = demo::hills(DEMO_CELLS, 7);
-        let viewport = Viewport::new(&render_state.device, &terrain);
-        let center = DEMO_CELLS as f32 * terrain.cell_size() * 0.5;
-        let camera = Camera::looking_at(Vec3::new(center, 0.0, center), 0.6, -0.65, 175.0);
+        let viewport = Viewport::new(&render_state.device);
         Self {
             render_state,
-            terrain,
             viewport,
-            camera,
+            camera: start_camera(None),
             drawn: None,
             texture: None,
             pivot: None,
+            held: None,
             hover: None,
+            height: None,
             draw_ms: 0.0,
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
+    /// Shows the view. While `blocked`, the map does not react to input.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        session: &mut Session,
+        brush: Brush,
+        blocked: bool,
+    ) -> Result<(), CommandError> {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         if rect.width() < 1.0 || rect.height() < 1.0 {
+            return Ok(());
+        }
+        self.upload(session);
+
+        let pointer = if blocked {
+            None
+        } else {
+            self.pan(ui);
+            self.navigate(ui, rect, &response);
+            response.hover_pos()
+        };
+        let painted = self.paint(ui, rect, &response, session, brush, blocked);
+        self.upload(session);
+
+        self.hover = pointer.and_then(|at| self.pick(rect, at, session.terrain()));
+        let wheel = ui.input(|i| i.smooth_scroll_delta().y);
+        if let Some(point) = self.hover
+            && wheel != 0.0
+        {
+            self.camera.zoom(point, (-wheel * ZOOM_SPEED).exp());
+        }
+        let height = self
+            .hover
+            .and_then(|p| session.terrain().height_at(p.x, p.z));
+        if height != self.height {
+            // The status bar was laid out before the view.
+            ui.ctx().request_repaint();
+        }
+        self.height = height;
+
+        // The outline follows the brush, which during a stroke is placed on the held map.
+        let center = match &self.held {
+            Some(held) => pointer.and_then(|at| self.pick(rect, at, held)),
+            None => self.hover,
+        };
+        let outline = center
+            .filter(|_| self.pivot.is_none())
+            .map(|p| BrushOutline {
+                center: [p.x, p.z],
+                radius: brush.radius() as f32,
+                hardness: (brush.hardness / 100.0) as f32,
+                square: brush.shape == Shape::Square,
+            });
+        self.draw(ui, rect, outline);
+        painted
+    }
+
+    /// Brings the meshes up to date with the map.
+    fn upload(&mut self, session: &mut Session) {
+        let stale = session.take_stale();
+        let device = &self.render_state.device;
+        if stale.everything {
+            self.viewport.load(device, session.terrain());
+            self.camera = start_camera(self.viewport.bounds());
+            self.held = None;
+        } else if !stale.chunks.is_empty() {
+            self.viewport
+                .update(device, session.terrain(), &stale.chunks);
+        } else {
             return;
         }
-        self.pan(ui);
+        self.drawn = None;
+    }
 
+    /// Orbits with a middle drag or a Shift drag.
+    fn navigate(&mut self, ui: &Ui, rect: Rect, response: &egui::Response) {
         let (press, delta, shift) = ui.input(|i| {
             (
                 i.pointer.press_origin(),
@@ -67,9 +142,14 @@ impl MapView {
             )
         });
         let orbiting = response.drag_started_by(PointerButton::Middle)
-            || (shift && response.drag_started_by(PointerButton::Primary));
+            || (shift && self.held.is_none() && response.drag_started_by(PointerButton::Primary));
         if orbiting {
-            self.pivot = press.and_then(|at| self.pick(rect, at));
+            // The pivot is what the drag started on.
+            self.pivot = press.and_then(|at| {
+                let (eye, direction) = (self.camera.eye, self.ray(rect, at));
+                let distance = -eye.y / direction.y;
+                (distance > 0.0 && distance < PICK_DISTANCE).then(|| eye + direction * distance)
+            });
         }
         if response.drag_stopped() {
             self.pivot = None;
@@ -80,16 +160,73 @@ impl MapView {
             self.camera
                 .orbit(pivot, -delta.x * ORBIT_SPEED, -delta.y * ORBIT_SPEED);
         }
+    }
 
-        self.hover = response.hover_pos().and_then(|at| self.pick(rect, at));
-        let wheel = ui.input(|i| i.smooth_scroll_delta().y);
-        if let Some(point) = self.hover
-            && wheel != 0.0
-        {
-            self.camera.zoom(point, (-wheel * ZOOM_SPEED).exp());
+    /// Turns the left button's presses, movements and releases into one stroke per drag. They
+    /// are read one by one, so a drag shorter than a frame is not lost.
+    fn paint(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        response: &egui::Response,
+        session: &mut Session,
+        brush: Brush,
+        blocked: bool,
+    ) -> Result<(), CommandError> {
+        let events = ui.input(|i| i.events.clone());
+        let mut points = Vec::new();
+        let mut result = Ok(());
+        for event in events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                } if !blocked
+                    && !modifiers.shift
+                    && rect.contains(pos)
+                    && response.contains_pointer() =>
+                {
+                    // A text field keeps the keyboard until something else takes it.
+                    ui.memory_mut(|m| {
+                        if let Some(focused) = m.focused() {
+                            m.surrender_focus(focused);
+                        }
+                    });
+                    self.held = Some(session.terrain().clone());
+                    if let Some(point) = self.stroke_point(rect, pos) {
+                        result = result.and(session.begin_stroke(brush, point));
+                    }
+                }
+                egui::Event::PointerMoved(pos) if session.is_painting() => {
+                    points.extend(self.stroke_point(rect, pos));
+                }
+                egui::Event::PointerButton {
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } => {
+                    result = result.and(session.continue_stroke(std::mem::take(&mut points)));
+                    session.end_stroke();
+                    self.held = None;
+                }
+                _ => {}
+            }
         }
+        result = result.and(session.continue_stroke(points));
+        // The release can be lost, for example when the window loses the focus.
+        if !ui.input(|i| i.pointer.primary_down()) || blocked {
+            session.end_stroke();
+            self.held = None;
+        }
+        result
+    }
 
-        self.draw(ui, rect);
+    /// Where on the ground the pointer puts the brush.
+    fn stroke_point(&self, rect: Rect, at: Pos2) -> Option<[f64; 2]> {
+        let point = self.pick(rect, at, self.held.as_ref()?)?;
+        Some([f64::from(point.x), f64::from(point.z)])
     }
 
     /// WASD moves over the ground while no text field has the keyboard.
@@ -119,18 +256,26 @@ impl MapView {
         }
     }
 
-    /// The terrain or ground point under the screen position `at`.
-    fn pick(&self, rect: Rect, at: Pos2) -> Option<Vec3> {
+    fn ray(&self, rect: Rect, at: Pos2) -> Vec3 {
         let ndc = Vec2::new(
             (at.x - rect.center().x) / rect.width(),
             (rect.center().y - at.y) / rect.height(),
         ) * 2.0;
-        let direction = self.camera.ray(ndc, rect.width() / rect.height());
-        self.terrain.pick(self.camera.eye, direction, PICK_DISTANCE)
+        self.camera.ray(ndc, rect.width() / rect.height())
     }
 
-    /// Redraws the picture only when the camera or the size changed, then shows it.
-    fn draw(&mut self, ui: &Ui, rect: Rect) {
+    /// The point seen at the screen position `at`: on the land, or on the surface of the sea.
+    fn pick(&self, rect: Rect, at: Pos2, terrain: &Terrain) -> Option<Vec3> {
+        let (eye, direction) = (self.camera.eye, self.ray(rect, at));
+        let hit = terrain.pick(eye, direction, PICK_DISTANCE)?;
+        if hit.y < 0.0 && eye.y > 0.0 && direction.y < 0.0 {
+            return Some(eye + direction * (-eye.y / direction.y));
+        }
+        Some(hit)
+    }
+
+    /// Redraws the picture only when something in it changed, then shows it.
+    fn draw(&mut self, ui: &Ui, rect: Rect, outline: Option<BrushOutline>) {
         let RenderState {
             device,
             queue,
@@ -158,11 +303,11 @@ impl MapView {
             }
             self.drawn = None;
         }
-        if self.drawn != Some(self.camera) {
+        if self.drawn != Some((self.camera, outline)) {
             let start = Instant::now();
-            self.viewport.render(device, queue, &self.camera);
+            self.viewport.render(device, queue, &self.camera, outline);
             self.draw_ms = start.elapsed().as_secs_f64() * 1000.0;
-            self.drawn = Some(self.camera);
+            self.drawn = Some((self.camera, outline));
         }
         if let Some(id) = self.texture {
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
@@ -175,10 +320,10 @@ impl MapView {
         let format = translator.catalogs().format();
         let metres = |value: f32| format!("{} m", format.number(f64::from(value), 1));
         let coordinates = self.hover.map_or_else(
-            || "—".to_owned(),
+            || "X —  Z —".to_owned(),
             |p| format!("X {}  Z {}", metres(p.x), metres(p.z)),
         );
-        let height = self.hover.map_or_else(|| "—".to_owned(), |p| metres(p.y));
+        let height = self.height.map_or_else(|| "—".to_owned(), metres);
         let memory = resident_megabytes().map_or_else(
             || "—".to_owned(),
             |mb| format!("{} MB", format.number(mb, 0)),
@@ -200,6 +345,19 @@ impl MapView {
             ),
         ]
     }
+}
+
+/// Looks at the middle of a map that has something on it, or at the origin of an empty one.
+fn start_camera(bounds: Option<(Vec3, Vec3)>) -> Camera {
+    let (target, distance) = bounds.map_or((Vec3::ZERO, START_DISTANCE), |(min, max)| {
+        let middle = (min + max) * 0.5;
+        let extent = (max.x - min.x).max(max.z - min.z);
+        (
+            Vec3::new(middle.x, 0.0, middle.z),
+            (extent * 1.35).clamp(60.0, 1500.0),
+        )
+    });
+    Camera::looking_at(target, 0.6, -0.75, distance)
 }
 
 /// Resident memory of this process; only read on Linux for now.

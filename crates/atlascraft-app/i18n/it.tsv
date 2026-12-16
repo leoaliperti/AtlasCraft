@@ -3,7 +3,6 @@
 	not available yet	non ancora disponibile
 	Options	Opzioni
 	Language	Lingua
-	Brush tools are not available yet.	Gli strumenti pennello non sono ancora disponibili.
 	Side panel	Pannello laterale
 	Chat	Chat
 	Assets	Asset
@@ -34,3 +33,31 @@
 	Hardness	Durezza
 	Shape	Forma
 	Strength	Intensità
+	Circle	Cerchio
+	Square	Quadrato
+	New (Ctrl+N)	Nuova (Ctrl+N)
+	Open (Ctrl+O)	Apri (Ctrl+O)
+	Save (Ctrl+S)	Salva (Ctrl+S)
+	Undo (Ctrl+Z)	Annulla (Ctrl+Z)
+	Redo (Ctrl+Y)	Ripeti (Ctrl+Y)
+	Untitled map	Mappa senza nome
+	Could not paint	Impossibile dipingere
+	Open map	Apri mappa
+	AtlasCraft project	Progetto AtlasCraft
+	Save map as	Salva mappa con nome
+	Saved	Salvata
+	Could not save	Impossibile salvare
+	Could not open	Impossibile aprire
+	No file dialog	Nessuna finestra di scelta file
+	That .atlas file already exists. Pick it to replace it.	Quel file .atlas esiste già. Selezionalo per sostituirlo.
+	Unsaved changes	Modifiche non salvate
+	Save the changes to this map?	Salvare le modifiche a questa mappa?
+	Save	Salva
+	Don't save	Non salvare
+	Cancel	Annulla
+	Recover unsaved work	Recupera il lavoro non salvato
+	AtlasCraft closed before this map was saved:	AtlasCraft si è chiuso prima di salvare questa mappa:
+	Recover	Recupera
+	Discard	Elimina
+	Not now	Non ora
+	Autosave failed	Salvataggio automatico non riuscito

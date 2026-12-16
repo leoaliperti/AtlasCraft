@@ -1,6 +1,7 @@
 # Rules for agents working on AtlasCraft
 
 - **English only** in code, identifiers, comments, commit messages, docs next to the code and user-facing source strings. (docs/PIANO.md is the one Italian document.)
+- If the `codegraph` CLI is installed, use it to find code (`codegraph explore "<question>"`, `callers`, `impact`) and run `codegraph sync` after editing.
 - The design is in docs/PIANO.md. Follow it; say so when you depart from it.
 - Rust only, edition 2024. No Electron, webview or Node.
 - Every change to a map goes through a command in `atlascraft-core`, so GUI, CLI and MCP share one path and undo/redo works.

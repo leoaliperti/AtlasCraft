@@ -78,6 +78,7 @@ pub fn run(options: Options) -> Result<(), String> {
         outcome: Rc::clone(&outcome),
     });
     let wants_screenshot = screenshot.is_some();
+    let demo = options.demo;
     let native = native_options(&spec);
     let creator = move |cc: &eframe::CreationContext<'_>| {
         let context = cc.egui_ctx.clone();
@@ -92,7 +93,11 @@ pub fn run(options: Options) -> Result<(), String> {
             .clone()
             .ok_or("the window has no wgpu renderer")?;
         let host = host_for(&translator);
-        let shell = Shell::new(render_state, translator);
+        // A screenshot run must not touch the user's unsaved work.
+        let recovery_dir = craft::settings::paths::data_dir(APP_ID)
+            .filter(|_| !wants_screenshot)
+            .map(|dir| dir.join("Recovery"));
+        let shell = Shell::new(render_state, translator, &cc.egui_ctx, demo, recovery_dir);
         Ok(Box::new(App {
             shell,
             host,
@@ -120,12 +125,18 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
-        embed::logic(context, || CloseDecision::Close);
+        embed::logic(context, || {
+            if self.shell.may_close() {
+                CloseDecision::Close
+            } else {
+                CloseDecision::Hold
+            }
+        });
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         embed::before_ui(ui.ctx(), frame);
-        if self.shell.show(ui) {
+        if self.shell.show(ui, frame) {
             self.host = host_for(&self.shell.translator);
             ui.ctx().request_repaint();
         }

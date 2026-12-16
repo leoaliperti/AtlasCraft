@@ -1,7 +1,12 @@
-//! Procedural terrain, shown until the map can be edited in the window.
+//! Procedural terrain for demonstrations and measurements.
 
-use crate::Terrain;
 use crate::terrain::locate;
+use crate::{Document, Settings, Terrain};
+
+/// A map that starts with the [`hills`] and an empty history.
+pub fn document(cells: i32, seed: u32) -> Document {
+    Document::from_terrain(Settings::default(), hills(cells, seed))
+}
 
 /// A square of rolling hills with valleys below sea level, `cells` 1 m cells long from the
 /// origin.

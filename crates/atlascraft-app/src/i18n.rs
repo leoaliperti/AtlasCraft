@@ -65,8 +65,9 @@ mod tests {
     /// Every literal passed to `t("…")` in the interface code.
     fn literals(source: &str) -> impl Iterator<Item = &str> {
         source
-            .split(".t(\"")
+            .split(".t(")
             .skip(1)
+            .filter_map(|rest| rest.trim_start().strip_prefix('"'))
             .filter_map(|rest| rest.split_once('"').map(|(key, _)| key))
     }
 
@@ -74,9 +75,13 @@ mod tests {
     fn italian_covers_every_interface_string() {
         let italian = Translator::new(Some("it")).unwrap();
         assert_eq!(italian.catalogs().check_all(), Vec::<String>::new());
-        let used = [include_str!("shell.rs"), include_str!("view.rs")]
-            .into_iter()
-            .flat_map(literals);
+        let used = [
+            include_str!("shell.rs"),
+            include_str!("view.rs"),
+            include_str!("files.rs"),
+        ]
+        .into_iter()
+        .flat_map(literals);
         let listed = crate::shell::TOOLS
             .iter()
             .map(|tool| tool.name)
