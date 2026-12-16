@@ -12,7 +12,7 @@ use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Segmented, Switch};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing};
-use craft::ui::display::{Divider, Text};
+use craft::ui::display::{Divider, Elide, Text};
 use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::WindowKey;
@@ -1100,7 +1100,8 @@ fn status_bar(ui: &mut Ui, shell: &mut Shell) {
             if index > 0 {
                 Divider::vertical().show(ui);
             }
-            Text::new(item.clone()).show(ui);
+            // Cut, not folded, when the window is narrow.
+            Text::new(item.clone()).elide(Elide::End).show(ui);
         }
     });
 }
