@@ -1,0 +1,11 @@
+/target
+**/*.rs.bk
+.env
+.env.*
+*.pem
+*.key
+.claude/
+plan/
+exports/
+*.log
+.DS_Store
