@@ -14,6 +14,7 @@ use eframe::egui::Ui;
 use crate::i18n::Translator;
 use crate::reshape::Element;
 use crate::shell::number;
+use crate::way;
 
 /// The most lanes one direction can have.
 const MAX_LANES: u8 = 3;
@@ -33,6 +34,7 @@ pub struct SelectionBar {
     path_width: Option<f64>,
     left: Option<f64>,
     right: Option<f64>,
+    radius: Option<f64>,
 }
 
 impl SelectionBar {
@@ -181,13 +183,37 @@ impl SelectionBar {
             return Vec::new();
         };
         Text::new(t.t("Selected point").to_owned()).show(ui);
+        let mut commands = Vec::new();
+        if let Some(roundabout) = node.roundabout {
+            let mut value = self.radius.unwrap_or(roundabout.radius);
+            let before = value;
+            let (min, max) = way::roundabout_radii();
+            let name = t.t("Roundabout radius").to_owned();
+            let range = (min, max.max(roundabout.radius));
+            number(ui, &name, "m", &mut value, range, 0.25, SliderScale::Linear);
+            if value != before {
+                self.radius = Some(value);
+            }
+            if settled
+                && let Some(chosen) = self.radius.take()
+                && (chosen - roundabout.radius).abs() > 1e-6
+            {
+                commands.push(way::roundabout(key, chosen));
+            }
+            if Button::new(t.t("Remove roundabout").to_owned())
+                .show(ui)
+                .clicked()
+            {
+                commands.push(Command::RoadRoundaboutRemove { node: id });
+            }
+        }
         // Paths have no sidewalks.
         let on_road = network
             .arms(key)
             .iter()
             .any(|&arm| network.segment(arm).is_ok_and(|s| !s.kind.is_path()));
         if !on_road {
-            return Vec::new();
+            return commands;
         }
         let entries = [
             Entry::new(Choice::Off, t.t("Off").to_owned()),
@@ -195,7 +221,6 @@ impl SelectionBar {
             Entry::new(Choice::Custom, t.t("Custom width").to_owned()),
         ];
         let range = (*SIDEWALK_WIDTHS.start(), *SIDEWALK_WIDTHS.end());
-        let mut commands = Vec::new();
         for (left, name, width_name, current, pending) in [
             (
                 true,

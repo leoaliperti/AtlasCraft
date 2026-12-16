@@ -32,6 +32,7 @@ use crate::nature::{self, Kind, Settings, preset_label};
 use crate::selection_bar::SelectionBar;
 use crate::session::{Erase, Session};
 use crate::view::{self, MapView, OBJECT_REFUSED};
+use crate::way;
 
 /// Cells along a side of the demonstration terrain.
 const DEMO_CELLS: i32 = 128;
@@ -203,11 +204,19 @@ impl Shell {
             });
         }
         // Esc is taken before the interface sees it, so that it only lets go of the object.
-        if !self.files.busy() && self.view.has_object() && !context.text_edit_focused() {
+        let rounding = self.places_roundabouts();
+        if !self.files.busy()
+            && (self.view.has_object() || rounding)
+            && !context.text_edit_focused()
+        {
             let before = input.events.len();
             input.events.retain(|event| !is_escape(event));
             if input.events.len() != before {
-                self.view.escape();
+                if self.view.has_object() {
+                    self.view.escape();
+                } else {
+                    self.settings.way.roundabout = false;
+                }
                 context.request_repaint();
             }
         }
@@ -312,6 +321,10 @@ impl Shell {
                 if let Err((what, error)) = edited {
                     shell.refused(what, &error);
                 }
+                let turned = shell.view.take_radius_turn();
+                if turned != 0.0 {
+                    shell.settings.way.turn_roundabout(turned);
+                }
                 if let Some(note) = shell.view.take_note() {
                     shell.files.message = Some(note);
                     ui.ctx().request_repaint();
@@ -399,6 +412,13 @@ impl Shell {
                     self.take_up(works);
                 }
             }
+            if self.drawing == Some(Kind::Road)
+                && !self.selecting
+                && pressed(Modifiers::NONE, Key::O)
+            {
+                self.settings.way.roundabout ^= true;
+                self.view.cancel_gesture();
+            }
             if pressed(Modifiers::NONE, Key::OpenBracket) {
                 self.resize(false);
             }
@@ -421,6 +441,11 @@ impl Shell {
         if works == Use::Draw(Kind::Brush) {
             self.side_tab = SideTab::Brush;
         }
+    }
+
+    /// The road tool is in hand and set to place roundabouts.
+    fn places_roundabouts(&self) -> bool {
+        !self.selecting && self.drawing == Some(Kind::Road) && self.settings.way.roundabout
     }
 
     /// Makes the tool in hand a step smaller or larger: what `[` and `]` do.
@@ -568,6 +593,7 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
         "Map sidewalk",
         "Map max slope",
         "Smoothing",
+        "Roundabout (O)",
     ]
     .map(|key| t.t(key).to_owned());
     // A preset that was deleted or undone cannot stay in hand.
@@ -657,8 +683,18 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
                         sidewalk_width,
                         max_slope,
                         smoothing,
+                        roundabout,
                     ] = &ways;
                     let way = &mut settings.way;
+                    Switch::new(Bind::bound(&mut way.roundabout))
+                        .label(roundabout.clone())
+                        .show(ui);
+                    if way.roundabout {
+                        let range = way::roundabout_radii();
+                        let value = &mut way.roundabout_radius;
+                        number(ui, &radius, "m", value, range, 0.25, linear);
+                        return;
+                    }
                     number(ui, lanes, "", &mut way.lanes, (1.0, 3.0), 1.0, linear);
                     Switch::new(Bind::bound(&mut way.one_way))
                         .label(one_way.clone())

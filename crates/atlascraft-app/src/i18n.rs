@@ -141,6 +141,16 @@ mod tests {
                 "too close",
             ])
             .chain([
+                "Roundabout (O)",
+                "it needs at least two roads",
+                "footpaths cannot join one",
+                "radius below the minimum for its lanes",
+                "a road is too short to reach it",
+                "a branch does not reach the ring",
+                "neighbouring roads are too close; use a larger radius",
+                "no room for the splitter island; widen the opening",
+            ])
+            .chain([
                 "Turn with the wheel; click or Shift+R to confirm, Esc to cancel",
                 "Turn with the wheel; release to place, Esc to cancel",
                 "Release to place, R or Shift+R to turn, Esc to cancel",

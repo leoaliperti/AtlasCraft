@@ -118,6 +118,9 @@ pub fn explain(translator: &Translator, error: &CommandError) -> String {
         CommandError::Road(RoadError::Invalid("segment length")) => {
             t("A stretch of road would be too short or too long")
         }
+        CommandError::Road(RoadError::Roundabout(reason)) => {
+            format!("{}: {}", t("The roundabout does not fit"), t(reason))
+        }
         CommandError::Road(error) => format!("{}: {error}", t("The road cannot be built")),
         _ => error.to_string(),
     }

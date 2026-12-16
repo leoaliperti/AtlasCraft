@@ -1,7 +1,8 @@
 //! The road and path tools: their settings, the command a drawn line stands for, and what
 //! the map would be with it.
 
-use atlascraft_core::road_model::graph::{PATH_WIDTHS, control_points};
+use atlascraft_core::road_model::graph::{NodeId, PATH_WIDTHS, control_points};
+use atlascraft_core::road_model::roundabout::min_radius;
 use atlascraft_core::road_model::stroke::{Point, StreamlineOptions, streamline};
 use atlascraft_core::roads::{Walk, WalkName};
 use atlascraft_core::{Command, CommandError, Document, Preview, RoadDraw, RoadIssue, RoadWarning};
@@ -14,6 +15,24 @@ const SNAP: f64 = 4.0;
 /// Tightest curves a freehand stroke is turned into, in metres.
 const ROAD_RADIUS: f64 = 15.0;
 const PATH_RADIUS: f64 = 3.0;
+/// Largest radius the controls offer for a roundabout; agents may ask for more.
+const WIDEST_ROUNDABOUT: f64 = 60.0;
+
+/// The radii the controls offer for a roundabout, from the smallest that one lane fits in.
+pub fn roundabout_radii() -> (f64, f64) {
+    (min_radius(1), WIDEST_ROUNDABOUT)
+}
+
+/// The command that puts a roundabout on a node.
+pub fn roundabout(node: NodeId, radius: f64) -> Command {
+    Command::RoadRoundabout {
+        node: node.0,
+        radius,
+        opening: None,
+        splitter_length: None,
+        lanes: None,
+    }
+}
 
 /// The settings of new roads and paths in the options bar.
 #[derive(Clone, Debug)]
@@ -29,6 +48,10 @@ pub struct Settings {
     pub sidewalk_width: Option<f64>,
     /// A slope limit of the map in percent being chosen, not yet applied.
     pub max_slope: Option<f64>,
+    /// The road tool places roundabouts instead of drawing.
+    pub roundabout: bool,
+    /// Radius of the next roundabout in metres.
+    pub roundabout_radius: f64,
 }
 
 impl Default for Settings {
@@ -41,6 +64,8 @@ impl Default for Settings {
             smoothing: 40.0,
             sidewalk_width: None,
             max_slope: None,
+            roundabout: false,
+            roundabout_radius: 14.0,
         }
     }
 }
@@ -51,9 +76,17 @@ impl Settings {
         if kind == Kind::Path {
             self.path_width =
                 (self.path_width + 0.25 * sign).clamp(*PATH_WIDTHS.start(), *PATH_WIDTHS.end());
+        } else if self.roundabout {
+            self.turn_roundabout(sign);
         } else {
             self.lanes = (self.lanes + sign).clamp(1.0, 3.0);
         }
+    }
+
+    /// Widens or narrows the next roundabout by `steps` metres.
+    pub fn turn_roundabout(&mut self, steps: f64) {
+        let (min, max) = roundabout_radii();
+        self.roundabout_radius = (self.roundabout_radius + steps).clamp(min, max);
     }
 }
 
@@ -150,6 +183,31 @@ impl Ghost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_roundabout_goes_on_a_crossing_in_one_step_and_is_refused_on_a_dead_end() {
+        let mut document = Document::default();
+        for line in [[[-60.0, 0.0], [60.0, 0.0]], [[0.0, -60.0], [0.0, 60.0]]] {
+            let road = command(Kind::Road, &Settings::default(), line.to_vec());
+            assert!(document.execute(&road).is_ok());
+        }
+        let network = document.road_network();
+        let by_arms = |arms| {
+            network
+                .nodes()
+                .map(|(id, _)| id)
+                .find(|&id| network.arms(id).len() == arms)
+        };
+        let (Some(crossing), Some(end)) = (by_arms(4), by_arms(1)) else {
+            panic!("the roads do not cross");
+        };
+        assert!(Ghost::new(&document, &roundabout(end, 14.0)).is_err());
+        assert!(document.execute(&roundabout(crossing, 14.0)).is_ok());
+        assert!(document.execute(&Command::Undo).is_ok());
+        let network = document.road_network();
+        assert!(network.nodes().all(|(_, n)| n.roundabout.is_none()));
+        assert_eq!(network.segments().count(), 4);
+    }
 
     #[test]
     fn a_shaky_stroke_becomes_a_few_points_and_one_way_drops_the_way_back() {

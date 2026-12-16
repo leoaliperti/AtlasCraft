@@ -193,3 +193,15 @@
 	Right sidewalk	Marciapiede destro
 	Left width	Larghezza sinistra
 	Right width	Larghezza destra
+	Roundabout (O)	Rotonda (O)
+	Roundabout radius	Raggio rotonda
+	Remove roundabout	Rimuovi rotonda
+	Click a junction to make a roundabout; the wheel or [ and ] change the radius. Click a roundabout to change or remove it; Esc cancels	Clicca un incrocio per farne una rotonda; la rotella o [ e ] cambiano il raggio. Clicca una rotonda per modificarla o rimuoverla; Esc annulla
+	The roundabout does not fit	La rotonda non ci sta
+	it needs at least two roads	servono almeno due strade
+	footpaths cannot join one	i sentieri non possono entrarci
+	radius below the minimum for its lanes	raggio sotto il minimo per le sue corsie
+	a road is too short to reach it	una strada è troppo corta per raggiungerla
+	a branch does not reach the ring	un ramo non raggiunge l'anello
+	neighbouring roads are too close; use a larger radius	strade vicine troppo ravvicinate: usa un raggio più grande
+	no room for the splitter island; widen the opening	non c'è spazio per l'isola spartitraffico: allarga l'apertura

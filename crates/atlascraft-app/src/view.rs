@@ -23,7 +23,7 @@ use crate::plan::Plan;
 use crate::player_view::Visit;
 use crate::reshape::{self, Element, Press, Reshape};
 use crate::session::{Erase, Session};
-use crate::way::Ghost;
+use crate::way::{self, Ghost};
 
 /// Radians of orbit per point of pointer movement.
 const ORBIT_SPEED: f32 = 0.006;
@@ -35,6 +35,8 @@ const START_DISTANCE: f32 = 175.0;
 const DRAG_THRESHOLD: f32 = 6.0;
 /// Degrees of free rotation per wheel notch.
 const TURN_PER_NOTCH: f64 = 5.0;
+/// Pixels within which the pointer takes a node to put a roundabout on.
+const ROUNDABOUT_SNAP: f32 = 28.0;
 /// Shortest time between two previews of a drawing.
 const PLAN_EVERY: Duration = Duration::from_millis(40);
 
@@ -120,6 +122,8 @@ pub struct MapView {
     roads_previewed: bool,
     /// Something to tell the user about what was just applied, already translated.
     note: Option<String>,
+    /// Metres the wheel asks to widen the next roundabout by.
+    radius_turn: f64,
 }
 
 /// The preview of what is being drawn.
@@ -167,7 +171,8 @@ impl Preview {
             [
                 road @ (Command::RoadDraw(_)
                 | Command::RoadInsertNode { .. }
-                | Command::RoadMoveNode { .. }),
+                | Command::RoadMoveNode { .. }
+                | Command::RoadRoundabout { .. }),
             ] => (None, Some(Ghost::new(session.document(), road))),
             commands => (Some(Plan::new(session.document(), commands)), None),
         };
@@ -204,12 +209,18 @@ impl MapView {
             preview: Preview::default(),
             roads_previewed: false,
             note: None,
+            radius_turn: 0.0,
         }
     }
 
     /// Takes what there is to tell about the last drawing applied.
     pub fn take_note(&mut self) -> Option<String> {
         self.note.take()
+    }
+
+    /// Takes how much the wheel asked to widen the next roundabout, in metres.
+    pub fn take_radius_turn(&mut self) -> f64 {
+        std::mem::take(&mut self.radius_turn)
     }
 
     /// The road, path or point that is selected.
@@ -351,9 +362,20 @@ impl MapView {
         let roads = !self.editing.is_dragging()
             && (selecting || matches!(tool, Some(Kind::Road | Kind::Path)));
         let mut reshaping = false;
+        let rounding = tool == Some(Kind::Road)
+            && settings.way.roundabout
+            && !blocked
+            && !self.editing.is_dragging();
         if roads && !blocked {
             self.reshape.check(session.document());
-            reshaping = self.road_input(ui, rect, &response, session, options);
+            if rounding {
+                self.drawing.cancel();
+                self.reshape.hover = None;
+                self.roundabout_input(ui, rect, &response, session, options);
+                reshaping = true;
+            } else {
+                reshaping = self.road_input(ui, rect, &response, session, options);
+            }
         } else {
             self.reshape = Reshape::default();
         }
@@ -378,8 +400,18 @@ impl MapView {
         self.editing.check(session.document());
 
         self.hover = pointer.and_then(|at| self.pick(rect, at, session.terrain()));
+        let target = pointer
+            .filter(|_| rounding && self.pivot.is_none())
+            .and_then(|at| self.roundabout_target(rect, at, session));
+        // Over a junction that can take one, the wheel sizes the roundabout instead of zooming.
+        let sizing = target.is_some_and(|(_, existing)| existing.is_none());
         let wheel = ui.input(|i| i.smooth_scroll_delta().y);
-        if self.editing.turns_freely() {
+        if sizing {
+            self.radius_turn += wheel_turn(ui) / TURN_PER_NOTCH;
+            if self.radius_turn != 0.0 {
+                ui.ctx().request_repaint();
+            }
+        } else if self.editing.turns_freely() {
             if pointer.is_some() {
                 self.editing.turn(wheel_turn(ui));
             }
@@ -409,6 +441,14 @@ impl MapView {
             _ if self.reshape.press.is_some_and(|press| press.dragging) => {
                 self.preview
                     .update(ui.ctx(), session, dragged.into_iter().collect());
+            }
+            Some(_) if rounding => {
+                let radius = settings.way.roundabout_radius;
+                let command = target
+                    .filter(|(_, existing)| existing.is_none())
+                    .map(|(node, _)| way::roundabout(node, radius));
+                self.preview
+                    .update(ui.ctx(), session, command.into_iter().collect());
             }
             Some(kind) => {
                 let hover = ground.filter(|_| self.pivot.is_none()).map(snapped);
@@ -446,6 +486,7 @@ impl MapView {
         let outline = center
             .filter(|_| self.pivot.is_none() && !selecting && !self.editing.is_dragging())
             .filter(|_| self.reshape.hover.is_none() && self.reshape.press.is_none())
+            .filter(|_| !rounding)
             .map(|p| BrushOutline {
                 center: [p.x, p.z],
                 radius: radius as f32,
@@ -457,7 +498,11 @@ impl MapView {
             self.draw_roads(ui, rect, session);
         }
         let editing_road = self.reshape.press.is_some() || self.reshape.selected.is_some();
-        if editing_road {
+        if rounding {
+            self.draw_ring(ui, rect, session, target, settings.way.roundabout_radius);
+            let hint = self.roundabout_hint(translator);
+            show_hint(ui, rect, &hint);
+        } else if editing_road {
             let mut hint = translator
                 .t("Drag a point or the line to shape the road; click the selected line to add a point; Delete removes, C makes a sharp or smooth corner, Esc lets go")
                 .to_owned();
@@ -664,6 +709,133 @@ impl MapView {
             }
         }
         taken
+    }
+
+    /// Places a roundabout on the junction clicked, or selects the one that is there.
+    fn roundabout_input(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        response: &egui::Response,
+        session: &mut Session,
+        options: Options<'_>,
+    ) {
+        for event in ui.input(|i| i.events.clone()) {
+            let egui::Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            } = event
+            else {
+                continue;
+            };
+            if modifiers.shift || !rect.contains(pos) || !response.contains_pointer() {
+                continue;
+            }
+            surrender_focus(ui.ctx());
+            match self.roundabout_target(rect, pos, session) {
+                Some((node, Some(_))) => self.reshape.selected = Some(Element::Node(node)),
+                Some((node, None)) => {
+                    let command = way::roundabout(node, options.settings.way.roundabout_radius);
+                    self.reshape.selected = None;
+                    self.change_road(session, &command, options.translator);
+                }
+                None => self.reshape.selected = None,
+            }
+        }
+        if let Some(Element::Node(node)) = self.reshape.selected
+            && !ui.ctx().text_edit_focused()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+        {
+            let command = Command::RoadRoundaboutRemove { node: node.0 };
+            self.change_road(session, &command, options.translator);
+        }
+    }
+
+    /// The node a roundabout would go on under the pointer, with the radius of the one it has.
+    /// An existing roundabout is taken anywhere inside its ring.
+    fn roundabout_target(
+        &self,
+        rect: Rect,
+        pos: Pos2,
+        session: &Session,
+    ) -> Option<(NodeId, Option<f64>)> {
+        let screen = self.projector(rect, session.terrain());
+        let ground = self.pick(rect, pos, session.terrain()).map(ground_position);
+        session
+            .document()
+            .road_network()
+            .nodes()
+            .filter_map(|(id, node)| {
+                let at = [node.position.x, node.position.z];
+                let radius = node.roundabout.map(|r| r.radius);
+                let gap = screen(at).map(|p| p.distance(pos));
+                let inside = radius.zip(ground).is_some_and(|(radius, ground)| {
+                    (ground[0] - at[0]).hypot(ground[1] - at[1]) <= radius
+                });
+                let near = gap.filter(|&gap| gap <= ROUNDABOUT_SNAP);
+                let distance = near.or(inside.then_some(ROUNDABOUT_SNAP))?;
+                Some((distance, id, radius))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, id, radius)| (id, radius))
+    }
+
+    /// The circle of the roundabout under the pointer or selected, red if it is refused.
+    fn draw_ring(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        session: &Session,
+        target: Option<(NodeId, Option<f64>)>,
+        new_radius: f64,
+    ) {
+        let selected = match self.reshape.selected {
+            Some(Element::Node(node)) => Some(node),
+            _ => None,
+        };
+        let refused = matches!(self.preview.road, Some(Err(_)));
+        let network = session.document().road_network();
+        let screen = self.projector(rect, session.terrain());
+        let painter = ui.painter_at(rect);
+        for (id, node) in network.nodes() {
+            let hovered = target.is_some_and(|(at, _)| at == id);
+            let chosen = selected == Some(id) && node.roundabout.is_some();
+            if !hovered && !chosen {
+                continue;
+            }
+            let radius = node.roundabout.map_or(new_radius, |r| r.radius);
+            let color = if refused && hovered {
+                ui.visuals().error_fg_color
+            } else {
+                egui::Color32::WHITE
+            };
+            let ring: Vec<Pos2> = (0..=64)
+                .filter_map(|step| {
+                    let angle = f64::from(step) / 64.0 * std::f64::consts::TAU;
+                    screen([
+                        node.position.x + radius * angle.cos(),
+                        node.position.z + radius * angle.sin(),
+                    ])
+                })
+                .collect();
+            painter.add(egui::Shape::line(ring, egui::Stroke::new(2.0, color)));
+            if let Some(center) = screen([node.position.x, node.position.z]) {
+                painter.circle_filled(center, 5.0, color);
+            }
+        }
+    }
+
+    /// How roundabouts are placed, and why the one under the pointer cannot be.
+    fn roundabout_hint(&self, translator: &Translator) -> String {
+        let how = translator.t(
+            "Click a junction to make a roundabout; the wheel or [ and ] change the radius. Click a roundabout to change or remove it; Esc cancels",
+        );
+        match self.road_shows(translator) {
+            Some(shows) => format!("{shows}\n{how}"),
+            None => how.to_owned(),
+        }
     }
 
     /// The road under the pointer; with the select tool, objects come first.
