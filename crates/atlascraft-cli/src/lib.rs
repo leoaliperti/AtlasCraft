@@ -1,0 +1,213 @@
+//! The command line of AtlasCraft (craft-contrib RFC-0018) and its MCP server.
+//!
+//! [`tools`] defines the MCP tools, independently of what runs them. [`Backend`] runs them:
+//! [`session::Session`] does so on its own map without a window. A later live mode can implement
+//! the same trait by forwarding calls to the running app.
+
+pub mod files;
+pub mod session;
+pub mod tools;
+mod view;
+
+use std::ffi::OsString;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+use atlascraft_core::{CellSize, Command as MapCommand, CommandError, Document, Settings};
+use clap::{Args, Parser, Subcommand};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub use tools::Backend;
+
+use crate::files::{FileError, Files};
+
+/// Largest script file that is read.
+const MAX_SCRIPT_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Parser)]
+#[command(name = "atlascraft-cli", version, propagate_version = true, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Action,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Serve the map tools to an agent over MCP on stdin and stdout.
+    ///
+    /// Both kinds of root are required, and no file outside them is read or written. Relative
+    /// paths in tool calls are resolved against the first write root.
+    Mcp(Roots),
+    /// Apply a script of commands to a project.
+    ///
+    /// The script is a JSON array of commands (or an object with a "commands" array), for example
+    /// [{"type":"stroke","mode":"raise","radius":8,"hardness":0.5,"shape":"circle",
+    /// "strength":1,"points":[[0,0],[20,5]]}]. Command types: stroke, begin_group, end_group,
+    /// rollback_group, undo, redo. Nothing is saved unless every command succeeds.
+    Run(RunArgs),
+}
+
+#[derive(Args)]
+struct Roots {
+    /// Folder that may be read (repeatable). Write roots can be read too.
+    #[arg(long = "automation-read-root", value_name = "DIR")]
+    read: Vec<PathBuf>,
+    /// Folder that may be written (repeatable).
+    #[arg(long = "automation-write-root", value_name = "DIR")]
+    write: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct RunArgs {
+    /// JSON file with the commands.
+    script: PathBuf,
+    /// Project to apply them to.
+    #[arg(long, value_name = "FILE", required_unless_present = "new")]
+    project: Option<PathBuf>,
+    /// Start from an empty map instead of a project.
+    #[arg(long, conflicts_with_all = ["project", "in_place"], requires = "output")]
+    new: bool,
+    /// Cell size of the new map in metres: 0.5, 1 or 2 [default: 1].
+    #[arg(long, value_name = "METRES", requires = "new", value_parser = parse_cell_size)]
+    cell_size: Option<CellSize>,
+    /// Where to save the result; an existing file is refused.
+    #[arg(long, value_name = "FILE", required_unless_present = "in_place")]
+    output: Option<PathBuf>,
+    /// Save over the project given with --project.
+    #[arg(long, conflicts_with = "output")]
+    in_place: bool,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    roots: Roots,
+}
+
+fn parse_cell_size(text: &str) -> Result<CellSize, &'static str> {
+    let metres: f32 = text.parse().map_err(|_| "not a number")?;
+    CellSize::try_from(metres)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum CliError {
+    #[error(transparent)]
+    File(#[from] FileError),
+    #[error("invalid script: {0}")]
+    Script(#[from] serde_json::Error),
+    #[error("command {index} was refused: {source}; nothing was saved")]
+    Command { index: usize, source: CommandError },
+    #[error("the script leaves a group open; nothing was saved")]
+    OpenGroup,
+    #[error("{0} exists already; use --in-place to change a project, or another --output")]
+    Exists(PathBuf),
+    #[error("cannot talk to the client: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Script {
+    List(Vec<Value>),
+    Object { commands: Vec<Value> },
+}
+
+/// Runs the tool and returns its exit code: 0 success, 1 failure, 2 usage error.
+pub fn run(
+    args: impl IntoIterator<Item = OsString>,
+    input: impl BufRead,
+    mut out: impl Write,
+    mut err: impl Write,
+) -> u8 {
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            let text = error.render().to_string();
+            // Nothing is left to report to if these streams are gone.
+            let written = match error.use_stderr() {
+                true => err.write_all(text.as_bytes()),
+                false => out.write_all(text.as_bytes()),
+            };
+            return match written {
+                Ok(()) => u8::try_from(error.exit_code()).unwrap_or(2),
+                Err(_) => 1,
+            };
+        }
+    };
+    let result = match cli.command {
+        Action::Mcp(roots) => serve(&roots, input, out),
+        Action::Run(args) => apply(&args, out),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            // The exit code already says that it failed.
+            let _ = writeln!(err, "error: {error}");
+            1
+        }
+    }
+}
+
+fn serve(roots: &Roots, input: impl BufRead, output: impl Write) -> Result<(), CliError> {
+    let files = Files::confined(&roots.read, &roots.write)?;
+    tools::server(session::Session::new(files)).serve(input, output)?;
+    Ok(())
+}
+
+fn apply(args: &RunArgs, mut out: impl Write) -> Result<(), CliError> {
+    // Giving either root confines the run.
+    let files = match args.roots.read.is_empty() && args.roots.write.is_empty() {
+        true => Files::unconfined(),
+        false => Files::confined(&args.roots.read, &args.roots.write)?,
+    };
+    let script = files.read(&args.script, MAX_SCRIPT_BYTES)?;
+    let values = match serde_json::from_slice(&script)? {
+        Script::List(commands) | Script::Object { commands } => commands,
+    };
+    let commands = values
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<Vec<MapCommand>, _>>()?;
+    let target = match (&args.output, &args.project) {
+        (Some(output), _) if files.exists(output)? => {
+            return Err(CliError::Exists(output.clone()));
+        }
+        (Some(output), _) => output,
+        (None, Some(project)) => project,
+        // The parser requires --output without --in-place, and --project with --in-place.
+        (None, None) => return Err(FileError::NoPath.into()),
+    };
+    let mut document = match &args.project {
+        Some(project) => files.load(project)?,
+        None => Document::new(Settings {
+            cell_size: args.cell_size.unwrap_or_default(),
+        }),
+    };
+    let mut open = false;
+    for (index, command) in commands.iter().enumerate() {
+        document
+            .execute(command)
+            .map_err(|source| CliError::Command { index, source })?;
+        match command {
+            MapCommand::BeginGroup => open = true,
+            MapCommand::EndGroup | MapCommand::RollbackGroup => open = false,
+            _ => {}
+        }
+    }
+    if open {
+        return Err(CliError::OpenGroup);
+    }
+    let saved = files.save(&document, target)?;
+    if args.json {
+        let report = json!({"commands": commands.len(), "saved": saved.display().to_string()});
+        writeln!(out, "{report}")?;
+    } else {
+        writeln!(
+            out,
+            "applied {} commands and saved {}",
+            commands.len(),
+            saved.display()
+        )?;
+    }
+    Ok(())
+}

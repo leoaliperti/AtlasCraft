@@ -9,10 +9,12 @@ pub mod demo;
 mod document;
 mod history;
 mod pick;
+pub mod preview;
 mod project;
+pub mod query;
 pub mod terrain;
 
-pub use command::{Command, CommandError, Mode, Shape, Stroke};
+pub use command::{Command, CommandError, MAX_POINTS, Mode, RADIUS_RANGE, Shape, Stroke};
 pub use document::{CellSize, Changes, Document, Settings};
 pub use project::ProjectError;
 pub use terrain::{Chunk, ChunkKey, Terrain};

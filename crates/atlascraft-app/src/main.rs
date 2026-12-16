@@ -5,6 +5,7 @@ mod brush;
 mod cli;
 mod files;
 mod i18n;
+mod player_view;
 mod session;
 mod shell;
 mod view;

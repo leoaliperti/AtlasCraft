@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/atlascraft-core", "crates/atlascraft-render", "crates/atlascraft-app", "crates/atlascraft-roads"]
+members = ["crates/atlascraft-cli", "crates/atlascraft-core", "crates/atlascraft-render", "crates/atlascraft-app", "crates/atlascraft-roads", "crates/atlascraft-player"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,12 @@ license = "Apache-2.0"
 rust-version = "1.95"
 
 [workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
+craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
+craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
 atlascraft-core = { path = "crates/atlascraft-core" }
+atlascraft-player = { path = "crates/atlascraft-player" }
 atlascraft-render = { path = "crates/atlascraft-render" }
 bytemuck = { version = "1", features = ["derive"] }
 craft = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862", features = ["ui", "ui-app", "dialogs", "platform", "settings"] }

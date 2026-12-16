@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 atlascraft-core.workspace = true
+atlascraft-player.workspace = true
 atlascraft-render.workspace = true
 craft.workspace = true
 eframe.workspace = true

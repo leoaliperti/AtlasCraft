@@ -1,0 +1,184 @@
+//! The tool as a user or agent runs it: arguments in, streams and exit code out.
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{Value, json};
+
+    /// Exit code, stdout and stderr of one invocation.
+    fn run(args: &[&str], input: &str) -> (u8, String, String) {
+        let args = std::iter::once("atlascraft-cli")
+            .chain(args.iter().copied())
+            .map(OsString::from);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = atlascraft_cli::run(args, input.as_bytes(), &mut out, &mut err);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (code, text(out), text(err))
+    }
+
+    /// An empty folder holding `read`, `write` and `outside`.
+    fn folders(name: &str) -> PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("atlascraft-cli-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for folder in ["read", "write", "outside"] {
+            std::fs::create_dir_all(base.join(folder)).unwrap();
+        }
+        base
+    }
+
+    /// The results of tool calls sent to one MCP server confined to `base`.
+    fn mcp(base: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
+        let input: String = calls
+            .iter()
+            .enumerate()
+            .map(|(id, (name, arguments))| {
+                let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}});
+                format!("{request}\n")
+            })
+            .collect();
+        let read = base.join("read");
+        let write = base.join("write");
+        let args = [
+            "mcp",
+            "--automation-read-root",
+            read.to_str().unwrap(),
+            "--automation-write-root",
+            write.to_str().unwrap(),
+        ];
+        let (code, out, err) = run(&args, &input);
+        assert_eq!(code, 0, "{err}");
+        out.lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["result"].clone())
+            .collect()
+    }
+
+    fn failed(result: &Value) -> bool {
+        result["isError"] == true
+    }
+
+    fn data(result: &Value) -> Value {
+        assert!(!failed(result), "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn mcp_needs_both_roots() {
+        let base = folders("roots");
+        let read = base.join("read");
+        for args in [
+            vec!["mcp"],
+            vec!["mcp", "--automation-read-root", read.to_str().unwrap()],
+        ] {
+            let (code, out, err) = run(&args, "");
+            assert_eq!(code, 1);
+            assert!(out.is_empty() && err.contains("root"), "{err}");
+        }
+        assert_eq!(run(&["mcp", "--nope"], "").0, 2);
+        assert_eq!(run(&["run", "--version"], "").0, 0);
+    }
+
+    #[test]
+    fn strokes_batches_and_undo_reach_the_saved_file() {
+        let base = folders("edit");
+        let plateau = json!({"mode": "flatten", "height": 10, "radius": 16, "points": [[0, 0]]});
+        let stroke = |radius: f64| {
+            json!({"type": "stroke", "mode": "raise", "radius": radius, "hardness": 1,
+                "shape": "circle", "strength": 1, "points": [[0, 0]]})
+        };
+        let here = json!({"min_x": 0, "min_z": 0, "max_x": 1, "max_z": 1, "columns": 2, "rows": 2});
+        let results = mcp(
+            &base,
+            &[
+                ("brush_stroke", plateau),
+                ("batch", json!({"commands": [stroke(4.0), stroke(4.0)]})),
+                ("map_heights", here.clone()),
+                ("undo", json!({})),
+                ("map_heights", here.clone()),
+                // The second command is out of range, so the first is taken back.
+                (
+                    "batch",
+                    json!({"commands": [stroke(4.0), stroke(10_000.0)]}),
+                ),
+                ("map_heights", here.clone()),
+                ("map_new", json!({})),
+                ("map_save", json!({"path": "island.atlas"})),
+                ("map_new", json!({})),
+                ("map_open", json!({"path": "island.atlas"})),
+                ("map_heights", here),
+                ("render_top", json!({"size": 64})),
+                ("render_view", json!({"width": 96, "height": 64})),
+            ],
+        );
+        let height = |i: usize| data(&results[i])["heights"][0][0].clone();
+        assert_eq!(height(2), json!(12.0));
+        assert_eq!(height(4), json!(10.0));
+        assert!(failed(&results[5]));
+        assert_eq!(height(6), json!(10.0));
+        assert!(
+            failed(&results[7]),
+            "unsaved work must not be dropped silently"
+        );
+        assert_eq!(height(11), json!(10.0));
+        for picture in &results[12..] {
+            assert_eq!(picture["content"][0]["mimeType"], "image/png", "{picture}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_outside_the_roots_is_touched() {
+        let base = folders("escape");
+        let secret = base.join("outside/secret.atlas");
+        std::fs::write(&secret, "marker").unwrap();
+        std::os::unix::fs::symlink(&secret, base.join("write/link.atlas")).unwrap();
+        std::fs::hard_link(&secret, base.join("write/hard.atlas")).unwrap();
+        let outside = secret.to_str().unwrap();
+        let read_only = base.join("read/new.atlas");
+        let mut calls = Vec::new();
+        for path in [
+            outside,
+            "../outside/secret.atlas",
+            "link.atlas",
+            "hard.atlas",
+        ] {
+            calls.push(("map_open", json!({"path": path})));
+            calls.push(("map_save", json!({"path": path, "overwrite": true})));
+        }
+        calls.push(("map_save", json!({"path": read_only.to_str().unwrap()})));
+        for result in mcp(&base, &calls) {
+            assert!(failed(&result), "{result}");
+            assert!(!result.to_string().contains("marker"));
+        }
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "marker");
+        assert!(!read_only.exists());
+    }
+
+    #[test]
+    fn a_script_replaces_a_project_only_when_asked() {
+        let base = folders("script");
+        let script = base.join("script.json");
+        let project = base.join("map.atlas");
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        let (script_text, project_text) = (text(&script), text(&project));
+        let stroke = r#"{"type":"stroke","mode":"raise","radius":8,"hardness":0.5,"shape":"circle","strength":1,"points":[[0,0]]}"#;
+        std::fs::write(&script, format!("[{stroke}]")).unwrap();
+        let new = ["run", &script_text, "--new", "--output", &project_text];
+        assert_eq!(run(&new, "").0, 0);
+        let saved = std::fs::read(&project).unwrap();
+        assert_eq!(run(&new, "").0, 1);
+        let change = ["run", &script_text, "--project", &project_text];
+        assert_eq!(run(&change, "").0, 2);
+        // A refused command leaves the project as it was.
+        std::fs::write(&script, format!(r#"[{stroke},{{"type":"redo"}}]"#)).unwrap();
+        let in_place = [&change[..], &["--in-place"]].concat();
+        assert_eq!(run(&in_place, "").0, 1);
+        assert_eq!(std::fs::read(&project).unwrap(), saved);
+        std::fs::write(&script, format!(r#"{{"commands":[{stroke}]}}"#)).unwrap();
+        assert_eq!(run(&in_place, "").0, 0);
+        assert_ne!(std::fs::read(&project).unwrap(), saved);
+    }
+}

@@ -2,9 +2,12 @@
 
 use glam::{EulerRot, Mat4, Quat, Vec2, Vec3};
 
-/// Vertical field of view.
+/// Vertical field of view of the editor camera.
 const FOV_Y: f32 = 50.0 * std::f32::consts::PI / 180.0;
 const NEAR: f32 = 0.5;
+/// Seen from inside the map the view is wider and things can be closer.
+const FIRST_PERSON_FOV_Y: f32 = 65.0 * std::f32::consts::PI / 180.0;
+const FIRST_PERSON_NEAR: f32 = 0.1;
 /// Steepest and flattest downward pitch, so the camera never flips or looks above the horizon.
 const PITCH_RANGE: (f32, f32) = (-1.55, -0.08);
 const DISTANCE_RANGE: (f32, f32) = (3.0, 1500.0);
@@ -15,6 +18,8 @@ pub struct Camera {
     pub eye: Vec3,
     yaw: f32,
     pitch: f32,
+    fov_y: f32,
+    near: f32,
 }
 
 impl Camera {
@@ -24,9 +29,27 @@ impl Camera {
             eye: target,
             yaw,
             pitch: pitch.clamp(PITCH_RANGE.0, PITCH_RANGE.1),
+            fov_y: FOV_Y,
+            near: NEAR,
         };
         camera.eye = target - camera.forward() * distance;
         camera
+    }
+
+    /// The camera of a character in the map, looking any way but straight up or down.
+    pub fn first_person(eye: Vec3, yaw: f32, pitch: f32) -> Self {
+        Self {
+            eye,
+            yaw,
+            pitch,
+            fov_y: FIRST_PERSON_FOV_Y,
+            near: FIRST_PERSON_NEAR,
+        }
+    }
+
+    /// Heading in radians; 0 looks along -Z.
+    pub fn yaw(&self) -> f32 {
+        self.yaw
     }
 
     fn rotation(&self) -> Quat {
@@ -41,12 +64,12 @@ impl Camera {
     /// World to clip space, with reversed depth (near is 1, far is 0) and no far plane.
     pub fn view_projection(&self, aspect: f32) -> Mat4 {
         let view = Mat4::from_rotation_translation(self.rotation(), self.eye).inverse();
-        Mat4::perspective_infinite_reverse_rh(FOV_Y, aspect, NEAR) * view
+        Mat4::perspective_infinite_reverse_rh(self.fov_y, aspect, self.near) * view
     }
 
     /// World direction of the ray through `ndc`, where x and y run from -1 to 1, y up.
     pub fn ray(&self, ndc: Vec2, aspect: f32) -> Vec3 {
-        let half = (FOV_Y * 0.5).tan();
+        let half = (self.fov_y * 0.5).tan();
         (self.rotation() * Vec3::new(ndc.x * half * aspect, ndc.y * half, -1.0)).normalize()
     }
 

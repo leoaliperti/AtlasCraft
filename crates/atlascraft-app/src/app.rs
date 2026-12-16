@@ -115,7 +115,8 @@ pub fn run(options: Options) -> Result<(), String> {
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, context: &egui::Context, _: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
+        self.shell.filter_input(context, input);
         embed::before_input(context, |output| {
             for (request, error) in &output.open_failures {
                 log::warn!("open request {request:?} failed: {error}");

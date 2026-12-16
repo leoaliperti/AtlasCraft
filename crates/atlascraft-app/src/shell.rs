@@ -88,6 +88,8 @@ pub struct Shell {
     files: Files,
     brush: Brush,
     title: String,
+    /// Player View was asked for with Tab.
+    toggle_view: bool,
 }
 
 impl Shell {
@@ -112,6 +114,7 @@ impl Shell {
             files,
             brush: Brush::default(),
             title: String::new(),
+            toggle_view: false,
         }
     }
 
@@ -120,10 +123,60 @@ impl Shell {
         self.files.may_close(&mut self.session)
     }
 
+    /// Takes from the input what must not reach the interface: Tab, which enters and leaves
+    /// Player View unless a control has the keyboard, and the pointer while the view holds it.
+    pub fn filter_input(&mut self, context: &egui::Context, input: &mut egui::RawInput) {
+        let inside = self.view.is_inside();
+        if !self.files.busy() && (inside || context.memory(|m| m.focused().is_none())) {
+            input.events.retain(|event| match event {
+                egui::Event::Key {
+                    key: Key::Tab,
+                    pressed,
+                    repeat,
+                    modifiers,
+                    ..
+                } if modifiers.is_none() => {
+                    self.toggle_view |= *pressed && !*repeat;
+                    false
+                }
+                _ => true,
+            });
+        }
+        if self.view.holds_cursor() {
+            let before = input.events.len();
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            if input.events.len() != before {
+                self.view.release_cursor(context);
+            }
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { pressed: true, .. }
+                        | egui::Event::MouseWheel { .. }
+                )
+            });
+            input.events.push(egui::Event::PointerGone);
+        }
+    }
+
     /// Draws the window. Returns true when the user picked another language.
     pub fn show(&mut self, ui: &mut Ui, window: &eframe::Frame) -> bool {
         let before = self.translator.lang();
-        if !self.files.busy() {
+        if std::mem::take(&mut self.toggle_view) {
+            self.view.toggle_player_view(ui.ctx(), &mut self.session);
+        }
+        // In Player View nothing is edited, and Ctrl with a letter means flying down.
+        if !self.files.busy() && !self.view.is_inside() {
             self.shortcuts(ui.ctx());
         }
         AppShell::new(WindowKey::main())
@@ -302,6 +355,7 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
     ]
     .map(|(icon, name, action)| (icon, name.to_owned(), action));
     let [size, hardness, shape, strength] = BRUSH_OPTIONS.map(|name| t.t(name).to_owned());
+    let inside = shell.view.is_inside();
     let brush = &mut shell.brush;
     let mut clicked = None;
     Bar::new(label, BarKind::Options)
@@ -309,6 +363,9 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
             Segmented::new(language.clone(), Bind::bound(&mut lang), &entries).show(ui);
         })
         .show(ui, |ui, _| {
+            if inside {
+                ui.disable();
+            }
             for (icon, name, action) in &commands {
                 let button = IconButton::new(IconId::new(icon))
                     .label(name.clone())
@@ -373,9 +430,31 @@ fn number(
 
 fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
     let Shell {
-        translator, brush, ..
+        translator,
+        brush,
+        view,
+        ..
     } = shell;
+    let inside = view.is_inside();
+    let mut toggle_view = false;
     ui.vertical_centered(|ui| {
+        // The button stays usable while everything that edits is not.
+        let name = translator.t("Player View");
+        let tip = if inside {
+            translator.t("Exit Player View")
+        } else {
+            name
+        };
+        let button = IconButton::new(IconId::new("eye"))
+            .label(name.to_owned())
+            .tooltip(format!("{tip} (Tab)"))
+            .selected(inside)
+            .show(ui);
+        toggle_view = button.clicked();
+        ui.separator();
+        if inside {
+            ui.disable();
+        }
         for tool in &TOOLS {
             let name = translator.t(tool.name).to_owned();
             let button = IconButton::new(IconId::new(tool.icon)).label(name.clone());
@@ -395,6 +474,9 @@ fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
             }
         }
     });
+    if toggle_view && !shell.files.busy() {
+        shell.view.toggle_player_view(ui.ctx(), &mut shell.session);
+    }
 }
 
 fn side_panel(ui: &mut Ui, shell: &mut Shell) {

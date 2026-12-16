@@ -1,0 +1,14 @@
+[package]
+name = "atlascraft-player"
+description = "First-person movement and collision of AtlasCraft's Player View, without UI or GPU code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+atlascraft-core.workspace = true
+glam.workspace = true
+
+[lints]
+workspace = true

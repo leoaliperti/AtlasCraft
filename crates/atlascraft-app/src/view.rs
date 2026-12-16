@@ -11,6 +11,7 @@ use glam::{Vec2, Vec3};
 
 use crate::brush::Brush;
 use crate::i18n::Translator;
+use crate::player_view::Visit;
 use crate::session::Session;
 
 /// Radians of orbit per point of pointer movement.
@@ -38,6 +39,8 @@ pub struct MapView {
     /// Surface height under the pointer.
     height: Option<f32>,
     draw_ms: f64,
+    /// Set while in Player View.
+    visit: Option<Visit>,
 }
 
 impl MapView {
@@ -54,7 +57,61 @@ impl MapView {
             hover: None,
             height: None,
             draw_ms: 0.0,
+            visit: None,
         }
+    }
+
+    /// Whether the view is in Player View, where the map cannot be edited.
+    pub fn is_inside(&self) -> bool {
+        self.visit.is_some()
+    }
+
+    /// Whether Player View holds the cursor.
+    pub fn holds_cursor(&self) -> bool {
+        self.visit.as_ref().is_some_and(Visit::is_captured)
+    }
+
+    /// Gives the cursor back without leaving Player View.
+    pub fn release_cursor(&mut self, context: &egui::Context) {
+        if let Some(visit) = &mut self.visit {
+            visit.capture(context, false);
+        }
+    }
+
+    /// Enters Player View where the middle of the picture looks, or leaves it.
+    pub fn toggle_player_view(&mut self, context: &egui::Context, session: &mut Session) {
+        if self.leave(context) {
+            return;
+        }
+        session.end_stroke();
+        self.held = None;
+        self.pivot = None;
+        self.hover = None;
+        let (eye, forward) = (self.camera.eye, self.camera.forward());
+        let at = session
+            .terrain()
+            .pick(eye, forward, PICK_DISTANCE)
+            .unwrap_or(eye);
+        let mut visit = Visit::new(session.terrain(), self.camera, at);
+        visit.capture(context, true);
+        self.visit = Some(visit);
+        context.memory_mut(|m| {
+            if let Some(focused) = m.focused() {
+                m.surrender_focus(focused);
+            }
+        });
+        context.request_repaint();
+    }
+
+    /// Goes back to the editor camera. Returns false if the view was not in Player View.
+    fn leave(&mut self, context: &egui::Context) -> bool {
+        let Some(mut visit) = self.visit.take() else {
+            return false;
+        };
+        visit.capture(context, false);
+        self.camera = visit.editor_camera;
+        context.request_repaint();
+        true
     }
 
     /// Shows the view. While `blocked`, the map does not react to input.
@@ -70,7 +127,11 @@ impl MapView {
         if rect.width() < 1.0 || rect.height() < 1.0 {
             return Ok(());
         }
-        self.upload(session);
+        self.upload(ui.ctx(), session);
+        if self.visit.is_some() {
+            self.show_visit(ui, rect, &response, session, blocked);
+            return Ok(());
+        }
 
         let pointer = if blocked {
             None
@@ -80,7 +141,7 @@ impl MapView {
             response.hover_pos()
         };
         let painted = self.paint(ui, rect, &response, session, brush, blocked);
-        self.upload(session);
+        self.upload(ui.ctx(), session);
 
         self.hover = pointer.and_then(|at| self.pick(rect, at, session.terrain()));
         let wheel = ui.input(|i| i.smooth_scroll_delta().y);
@@ -115,9 +176,34 @@ impl MapView {
         painted
     }
 
+    /// One frame of Player View, which repaints continuously.
+    fn show_visit(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        response: &egui::Response,
+        session: &Session,
+        blocked: bool,
+    ) {
+        let Some(visit) = &mut self.visit else {
+            return;
+        };
+        if response.clicked() && !blocked {
+            visit.capture(ui.ctx(), true);
+        }
+        visit.advance(ui.ctx(), session.terrain(), blocked);
+        self.camera = visit.camera();
+        self.draw(ui, rect, None);
+        ui.ctx().request_repaint();
+    }
+
     /// Brings the meshes up to date with the map.
-    fn upload(&mut self, session: &mut Session) {
+    fn upload(&mut self, context: &egui::Context, session: &mut Session) {
         let stale = session.take_stale();
+        if stale.everything {
+            // Another map: the character has nowhere to be.
+            self.leave(context);
+        }
         let device = &self.render_state.device;
         if stale.everything {
             self.viewport.load(device, session.terrain());
@@ -319,18 +405,34 @@ impl MapView {
     pub fn status(&self, translator: &Translator) -> Vec<String> {
         let format = translator.catalogs().format();
         let metres = |value: f32| format!("{} m", format.number(f64::from(value), 1));
-        let coordinates = self.hover.map_or_else(
+        // In Player View the readouts are about the character, not the pointer.
+        let feet = self.visit.as_ref().map(|visit| visit.player().feet());
+        let coordinates = feet.or(self.hover).map_or_else(
             || "X —  Z —".to_owned(),
             |p| format!("X {}  Z {}", metres(p.x), metres(p.z)),
         );
-        let height = self.height.map_or_else(|| "—".to_owned(), metres);
+        let height = feet
+            .map(|p| p.y)
+            .or(self.height)
+            .map_or_else(|| "—".to_owned(), metres);
         let memory = resident_megabytes().map_or_else(
             || "—".to_owned(),
             |mb| format!("{} MB", format.number(mb, 0)),
         );
+        let height = format!("{}: {height}", translator.t("Height"));
+        if let Some(visit) = &self.visit {
+            // The way of moving and how to get out take the place of the editor's readouts.
+            let hint = if visit.is_captured() {
+                translator.t("Press Esc to release the mouse, Tab to leave Player View")
+            } else {
+                translator.t("Click the view to look around, press Tab to leave Player View")
+            };
+            let mode = translator.t(visit.mode_name()).to_owned();
+            return vec![mode, coordinates, height, hint.to_owned()];
+        }
         vec![
             coordinates,
-            format!("{}: {height}", translator.t("Height")),
+            height,
             format!(
                 "{}: {} ms",
                 translator.t("Viewport CPU time"),

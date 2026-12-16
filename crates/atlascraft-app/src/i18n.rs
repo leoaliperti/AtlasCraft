@@ -85,7 +85,8 @@ mod tests {
         let listed = crate::shell::TOOLS
             .iter()
             .map(|tool| tool.name)
-            .chain(crate::shell::BRUSH_OPTIONS);
+            .chain(crate::shell::BRUSH_OPTIONS)
+            .chain(["Walk", "Fly"]);
         let missing: Vec<&str> = used
             .chain(listed)
             .filter(|key| italian.catalogs().get(italian.lang(), "", key).is_none())

@@ -1,0 +1,210 @@
+//! Pictures of a map made on the CPU, for agents and scripts.
+
+use glam::Vec3;
+
+use crate::Terrain;
+use crate::terrain::normal_from;
+
+/// sRGB colour of the empty map, which becomes sea.
+pub const SEA_COLOR: [u8; 3] = [24, 52, 84];
+
+/// An 8-bit RGB image, row by row from the top.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<u8>,
+    /// Metres between two grid lines.
+    pub grid_spacing: f64,
+}
+
+/// sRGB colour of the ground at `height` metres with surface `normal`, lit from the north-west.
+pub fn surface_color(height: f32, normal: Vec3) -> [u8; 3] {
+    // (height, colour) stops; the colour is interpolated between them.
+    const LAND: [(f32, [f32; 3]); 6] = [
+        (0.0, [214.0, 196.0, 140.0]),
+        (2.0, [126.0, 168.0, 82.0]),
+        (20.0, [72.0, 128.0, 60.0]),
+        (45.0, [134.0, 112.0, 76.0]),
+        (90.0, [146.0, 142.0, 138.0]),
+        (150.0, [236.0, 238.0, 242.0]),
+    ];
+    const WATER: [(f32, [f32; 3]); 3] = [
+        (-30.0, [32.0, 68.0, 112.0]),
+        (-6.0, [50.0, 108.0, 156.0]),
+        (0.0, [116.0, 176.0, 188.0]),
+    ];
+    let stops: &[(f32, [f32; 3])] = if height < 0.0 { &WATER } else { &LAND };
+    let mut color = [0.0; 3];
+    let mut below: Option<(f32, [f32; 3])> = None;
+    for &(at, stop) in stops {
+        color = match below {
+            Some((from, low)) if height < at => {
+                let t = ((height - from) / (at - from)).clamp(0.0, 1.0);
+                [0, 1, 2].map(|i| low[i] + (stop[i] - low[i]) * t)
+            }
+            _ => stop,
+        };
+        if height < at {
+            break;
+        }
+        below = Some((at, stop));
+    }
+    // Steep ground above water shows rock.
+    let rock = ((0.82 - normal.y) / 0.2).clamp(0.0, 1.0);
+    if height >= 0.0 {
+        color = [0, 1, 2].map(|i| color[i] + ([128.0, 120.0, 112.0][i] - color[i]) * rock);
+    }
+    let sun = Vec3::new(-1.0, 1.4, -1.0).normalize();
+    let light = 0.45 + 0.75 * normal.dot(sun).max(0.0);
+    color.map(|c| (c * light).clamp(0.0, 255.0) as u8)
+}
+
+/// The map seen from straight above, between the world positions `min` and `max` (`[x, z]`,
+/// metres). +X is to the right and +Z is down. Labelled grid lines give world coordinates.
+pub fn top_down(
+    terrain: &Terrain,
+    min: [f64; 2],
+    max: [f64; 2],
+    width: u32,
+    height: u32,
+) -> Picture {
+    let cell = f64::from(terrain.cell_size());
+    let scale = [
+        (max[0] - min[0]) / f64::from(width.max(1)),
+        (max[1] - min[1]) / f64::from(height.max(1)),
+    ];
+    // Samples skipped between shading neighbours when a pixel covers several cells.
+    let step = (scale[0] / cell).floor().max(1.0) as i32;
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for py in 0..height {
+        for px in 0..width {
+            let x = min[0] + (f64::from(px) + 0.5) * scale[0];
+            let z = min[1] + (f64::from(py) + 0.5) * scale[1];
+            let (ix, iz) = ((x / cell).round() as i32, (z / cell).round() as i32);
+            let color = terrain.sample(ix, iz).map_or(SEA_COLOR, |h| {
+                let normal = normal_from(
+                    |sx, sz| terrain.sample(sx * step, sz * step),
+                    ix.div_euclid(step),
+                    iz.div_euclid(step),
+                    (cell * f64::from(step)) as f32,
+                );
+                surface_color(h, normal)
+            });
+            rgb.extend(color);
+        }
+    }
+    let mut picture = Picture {
+        width,
+        height,
+        rgb,
+        grid_spacing: spacing(scale[0].max(scale[1]) * 90.0),
+    };
+    grid(&mut picture, min, scale);
+    picture
+}
+
+/// The first of 1, 2, 5, 10, 20, ... that is at least `wanted`.
+fn spacing(wanted: f64) -> f64 {
+    let decade = 10f64.powf(wanted.max(1.0).log10().floor());
+    [1.0, 2.0, 5.0]
+        .into_iter()
+        .map(|m| m * decade)
+        .find(|s| *s >= wanted)
+        .unwrap_or(10.0 * decade)
+}
+
+/// Draws the grid lines and their coordinates: X along the top, Z along the left.
+fn grid(picture: &mut Picture, min: [f64; 2], scale: [f64; 2]) {
+    let spacing = picture.grid_spacing;
+    let size = [picture.width, picture.height];
+    for axis in 0..2 {
+        // Adding zero turns a negative zero, which would be labelled "-0", into zero.
+        let mut line = (min[axis] / spacing).ceil() * spacing + 0.0;
+        loop {
+            let at = ((line - min[axis]) / scale[axis]) as i64;
+            if !(0..i64::from(size[axis])).contains(&at) {
+                break;
+            }
+            for other in 0..i64::from(size[1 - axis]) {
+                let (x, y) = if axis == 0 { (at, other) } else { (other, at) };
+                blend(picture, x, y, [255, 255, 255], 70);
+            }
+            let (x, y) = if axis == 0 { (at + 3, 3) } else { (3, at + 3) };
+            // Keep the corner for neither axis, where two labels would overlap.
+            if at > 24 {
+                label(picture, x, y, &format!("{line:.0}"));
+            }
+            line += spacing;
+        }
+    }
+}
+
+fn blend(picture: &mut Picture, x: i64, y: i64, color: [u8; 3], alpha: u16) {
+    if x < 0 || y < 0 || x >= i64::from(picture.width) || y >= i64::from(picture.height) {
+        return;
+    }
+    let start = (y as usize * picture.width as usize + x as usize) * 3;
+    if let Some(pixel) = picture.rgb.get_mut(start..start + 3) {
+        for (channel, new) in pixel.iter_mut().zip(color) {
+            *channel = ((u16::from(*channel) * (255 - alpha) + u16::from(new) * alpha) / 255) as u8;
+        }
+    }
+}
+
+/// Digits and minus sign, 3 by 5 pixels, one bit per pixel from the top left.
+fn label(picture: &mut Picture, x: i64, y: i64, text: &str) {
+    const DIGITS: [u16; 10] = [
+        0b111_101_101_101_111,
+        0b010_110_010_010_111,
+        0b111_001_111_100_111,
+        0b111_001_111_001_111,
+        0b101_101_111_001_001,
+        0b111_100_111_001_111,
+        0b111_100_111_101_111,
+        0b111_001_001_001_001,
+        0b111_101_111_101_111,
+        0b111_101_111_001_111,
+    ];
+    let glyphs: Vec<u16> = text
+        .chars()
+        .filter_map(|c| match c {
+            '-' => Some(0b000_000_111_000_000),
+            _ => c.to_digit(10).and_then(|d| DIGITS.get(d as usize).copied()),
+        })
+        .collect();
+    // A dark backing, then the glyphs at twice their size.
+    for dy in -1..11 {
+        for dx in -1..(8 * glyphs.len() as i64) {
+            blend(picture, x + dx, y + dy, [0, 0, 0], 150);
+        }
+    }
+    for (n, glyph) in glyphs.iter().enumerate() {
+        for dy in 0..10 {
+            for dx in 0..6 {
+                if glyph & (1 << (14 - (dy / 2 * 3 + dx / 2))) != 0 {
+                    blend(picture, x + n as i64 * 8 + dx, y + dy, [255, 255, 255], 255);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{demo, query};
+
+    #[test]
+    fn land_and_empty_sea_appear_where_they_are() {
+        let terrain = demo::hills(64, 3);
+        let picture = top_down(&terrain, [0.0, 0.0], [128.0, 64.0], 128, 64);
+        assert_eq!(picture.rgb.len(), 128 * 64 * 3);
+        let pixel = |x: usize, y: usize| picture.rgb.get((y * 128 + x) * 3..(y * 128 + x) * 3 + 3);
+        // Away from grid lines and labels: the east half was never painted.
+        assert_eq!(pixel(115, 41), Some(&SEA_COLOR[..]));
+        assert_ne!(pixel(31, 41), Some(&SEA_COLOR[..]));
+        let summary = query::summary(&terrain);
+        assert!(summary.is_some_and(|s| s.min == [0.0, 0.0] && s.max == [64.0, 64.0]));
+    }
+}

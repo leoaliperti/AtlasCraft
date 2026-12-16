@@ -1,0 +1,231 @@
+//! The map through a perspective camera, rasterized on the CPU.
+
+use std::collections::HashMap;
+
+use atlascraft_core::preview::{Picture, SEA_COLOR, surface_color};
+use atlascraft_core::{Terrain, query};
+use craft_raster3d::{
+    Camera, Limits, Material, Projection, RenderError, Scene, Vertex, linear_to_srgb,
+    srgb_to_linear, try_render_cpu,
+};
+use glam::Vec3;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+/// Most terrain quads along one axis; larger maps are sampled more coarsely.
+const MAX_QUADS: f64 = 512.0;
+const SKY_COLOR: [u8; 3] = [168, 198, 230];
+/// Just under 0, so that ground at exactly sea level stays visible.
+const SEA_LEVEL: f32 = -0.02;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ViewError {
+    #[error("give eye and target together, as finite positions that differ, within 1000000 m")]
+    Camera,
+    #[error("width must be 64 to 1600, height 64 to 1200 and fov_y 10 to 120")]
+    Range,
+    #[error("cannot render: {0}")]
+    Render(#[from] RenderError),
+}
+
+#[derive(Deserialize)]
+pub struct ViewArgs {
+    eye: Option<[f64; 3]>,
+    target: Option<[f64; 3]>,
+    fov_y: Option<f64>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+/// Triangles of one flat colour each.
+#[derive(Default)]
+struct Mesh {
+    scene: Scene,
+    materials: HashMap<[u8; 3], u32>,
+}
+
+impl Mesh {
+    fn triangle(&mut self, corners: [Vec3; 3], color: [u8; 3]) {
+        // Rounding the colour keeps the number of materials small.
+        let color = color.map(|c| c & 0xfc);
+        let materials = &mut self.scene.materials;
+        let material = *self.materials.entry(color).or_insert_with(|| {
+            let [r, g, b] = color.map(|c| srgb_to_linear(f32::from(c) / 255.0));
+            materials.push(Material {
+                base: [r, g, b, 1.0],
+                unlit: true,
+                double_sided: true,
+                ..Material::default()
+            });
+            materials.len() as u32 - 1
+        });
+        for corner in corners {
+            self.scene.indices.push(self.scene.vertices.len() as u32);
+            self.scene.vertices.push(Vertex {
+                pos: corner.to_array(),
+                material,
+                ..Vertex::default()
+            });
+        }
+    }
+
+    /// The ground between `min` and `max`, one quad every `step` samples.
+    fn terrain(&mut self, terrain: &Terrain, min: [i32; 2], max: [i32; 2], step: i32) {
+        let cell = terrain.cell_size();
+        let height = |x: i32, z: i32| terrain.sample(x, z);
+        let at = |x: i32, z: i32, y: f32| Vec3::new(x as f32 * cell, y, z as f32 * cell);
+        let exists = |x: i32, z: i32| {
+            height(x, z).is_some()
+                && height(x + step, z).is_some()
+                && height(x, z + step).is_some()
+                && height(x + step, z + step).is_some()
+        };
+        for z in (min[1]..max[1]).step_by(step as usize) {
+            for x in (min[0]..max[0]).step_by(step as usize) {
+                let (Some(h00), Some(h10), Some(h01), Some(h11)) = (
+                    height(x, z),
+                    height(x + step, z),
+                    height(x, z + step),
+                    height(x + step, z + step),
+                ) else {
+                    continue;
+                };
+                let p00 = at(x, z, h00);
+                let p10 = at(x + step, z, h10);
+                let p01 = at(x, z + step, h01);
+                let p11 = at(x + step, z + step, h11);
+                for [a, b, c] in [[p00, p01, p10], [p10, p01, p11]] {
+                    let normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
+                    let color = surface_color((a.y + b.y + c.y) / 3.0, normal);
+                    self.triangle([a, b, c], color);
+                }
+                // Walls down to the water where raised ground borders nothing.
+                for (neighbour, a, b) in [
+                    ((x - step, z), p00, p01),
+                    ((x + step, z), p11, p10),
+                    ((x, z - step), p10, p00),
+                    ((x, z + step), p01, p11),
+                ] {
+                    if a.y.max(b.y) <= 0.5 || exists(neighbour.0, neighbour.1) {
+                        continue;
+                    }
+                    let (low_a, low_b) = (a.with_y(SEA_LEVEL), b.with_y(SEA_LEVEL));
+                    let color = [96, 82, 66];
+                    self.triangle([a, b, low_a], color);
+                    self.triangle([low_a, b, low_b], color);
+                }
+            }
+        }
+    }
+}
+
+pub fn render(terrain: &Terrain, args: &ViewArgs) -> Result<(Picture, Value), ViewError> {
+    let width = args.width.unwrap_or(960);
+    let height = args.height.unwrap_or(640);
+    let fov_y = args.fov_y.unwrap_or(50.0);
+    if !(64..=1600).contains(&width)
+        || !(64..=1200).contains(&height)
+        || !(10.0..=120.0).contains(&fov_y)
+    {
+        return Err(ViewError::Range);
+    }
+    let cell = f64::from(terrain.cell_size());
+    let summary = query::summary(terrain);
+    let (min, max) = summary.map_or(([-64.0; 2], [64.0; 2]), |s| (s.min, s.max));
+    let extent = (max[0] - min[0]).max(max[1] - min[1]).max(32.0);
+    let (eye, target) = match (args.eye, args.target) {
+        (Some(eye), Some(target)) => (eye, target),
+        (None, None) => {
+            let top = summary.map_or(0.0, |s| f64::from(s.max_height.max(0.0)));
+            let target = [(min[0] + max[0]) / 2.0, top * 0.3, (min[1] + max[1]) / 2.0];
+            let distance = extent * 0.9 + top;
+            let (up, back) = 35f64.to_radians().sin_cos();
+            let eye = [
+                target[0],
+                target[1] + distance * up,
+                target[2] + distance * back,
+            ];
+            (eye, target)
+        }
+        _ => return Err(ViewError::Camera),
+    };
+    let far_off = eye
+        .iter()
+        .chain(&target)
+        .any(|c| c.is_nan() || c.abs() > 1e6);
+    let offset = [0, 1, 2].map(|i| target[i] - eye[i]);
+    let distance = offset.iter().map(|d| d * d).sum::<f64>().sqrt();
+    if far_off || distance < 0.1 {
+        return Err(ViewError::Camera);
+    }
+
+    let mut mesh = Mesh::default();
+    let mut step = 1;
+    if summary.is_some() {
+        step = (extent / cell / MAX_QUADS).ceil().max(1.0) as i32;
+        let sample = |metres: f64| (metres / cell).round() as i32;
+        mesh.terrain(
+            terrain,
+            [sample(min[0]), sample(min[1])],
+            [sample(max[0]), sample(max[1])],
+            step,
+        );
+    }
+    // The sea reaches far enough to meet the horizon.
+    let reach = (extent + distance).max(2000.0) as f32 * 20.0;
+    let centre = Vec3::new(eye[0] as f32, SEA_LEVEL, eye[2] as f32);
+    let corner = |x: f32, z: f32| centre + Vec3::new(x * reach, 0.0, z * reach);
+    let sea = SEA_COLOR.map(|c| c.saturating_add(20));
+    mesh.triangle(
+        [corner(-1.0, -1.0), corner(-1.0, 1.0), corner(1.0, -1.0)],
+        sea,
+    );
+    mesh.triangle(
+        [corner(1.0, -1.0), corner(-1.0, 1.0), corner(1.0, 1.0)],
+        sea,
+    );
+
+    let mut scene = mesh.scene;
+    scene.opaque_count = scene.indices.len() as u32;
+    scene.ssaa = 2;
+    scene.width = width * scene.ssaa;
+    scene.height = height * scene.ssaa;
+    // Looking straight up or down needs another direction for the top of the picture: north.
+    let vertical = offset[0].hypot(offset[2]) < distance * 1e-3;
+    Camera {
+        eye,
+        target,
+        up: if vertical {
+            [0.0, 0.0, -1.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        },
+        projection: Projection::Perspective { fov_y },
+    }
+    .apply(&mut scene)?;
+    let (image, _) = try_render_cpu(&scene, &Limits::default())?;
+    let sky = SKY_COLOR.map(|c| srgb_to_linear(f32::from(c) / 255.0));
+    let rgb = image
+        .data
+        .iter()
+        .flat_map(|&[r, g, b, alpha]| {
+            // Premultiplied colour over the sky.
+            let color = [r, g, b];
+            [0, 1, 2].map(|i| {
+                let linear = color[i] + sky[i] * (1.0 - alpha);
+                (linear_to_srgb(linear.clamp(0.0, 1.0)) * 255.0).round() as u8
+            })
+        })
+        .collect();
+    let picture = Picture {
+        width: image.width,
+        height: image.height,
+        rgb,
+        grid_spacing: 0.0,
+    };
+    let info = json!({
+        "eye": eye, "target": target, "fov_y": fov_y,
+        "terrain_sampled_every_m": f64::from(step) * cell,
+    });
+    Ok((picture, info))
+}
