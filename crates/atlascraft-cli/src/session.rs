@@ -1,10 +1,16 @@
 //! What the tools do to a map. The map is one held by this process without a window
 //! ([`Session`]), or the one open in the desktop app, which implements [`MapHost`].
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use atlascraft_core::asset::{Category, MAX_DESCRIPTION_BYTES, MAX_MODEL_BYTES};
 use atlascraft_core::preview::{self, Picture};
-use atlascraft_core::{CellSize, Changes, Command, CommandError, Document, Mode, Settings, query};
+use atlascraft_core::{
+    Asset, AssetError, CellSize, Changes, Command, CommandError, Document, Library, Mode, Placed,
+    Settings, query,
+};
 use craft_mcp_server::{image_result, text_result};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -41,6 +47,8 @@ enum ToolError {
     Exists(PathBuf),
     #[error(transparent)]
     View(#[from] ViewError),
+    #[error("the asset was refused: {0}")]
+    Asset(#[from] AssetError),
     #[error("cannot encode the picture: {0}")]
     Png(#[from] png::EncodingError),
 }
@@ -55,6 +63,8 @@ pub enum Reply {
 pub trait MapHost {
     fn document(&self) -> &Document;
     fn execute(&mut self, command: &Command) -> Result<Changes, CommandError>;
+    /// Gives the map the assets that new objects can be made of.
+    fn use_library(&mut self, library: &Arc<Library>);
     /// The file the map came from or was last saved to.
     fn path(&self) -> Option<&Path>;
     fn is_unsaved(&self) -> bool;
@@ -92,8 +102,12 @@ impl MapHost for Headless {
 
     fn execute(&mut self, command: &Command) -> Result<Changes, CommandError> {
         let changes = self.document.execute(command)?;
-        self.unsaved |= !changes.chunks.is_empty();
+        self.unsaved |= !changes.is_empty();
         Ok(changes)
+    }
+
+    fn use_library(&mut self, library: &Arc<Library>) {
+        self.document.set_library(Arc::clone(library));
     }
 
     fn path(&self) -> Option<&Path> {
@@ -125,13 +139,15 @@ impl MapHost for Headless {
 /// The tools on a map of this process.
 pub struct Session {
     files: Files,
+    library: Arc<Library>,
     map: Headless,
 }
 
 impl Session {
-    pub fn new(files: Files) -> Self {
+    pub fn new(files: Files, library: Arc<Library>) -> Self {
         Self {
             files,
+            library,
             map: Headless::default(),
         }
     }
@@ -142,9 +158,23 @@ impl Session {
     }
 }
 
-/// The MCP tool result of one call on `map`, with file access limited to `files`.
-pub fn call(map: &mut dyn MapHost, files: &Files, name: &str, args: &Value) -> Value {
-    match (Call { map, files }).run(name, args) {
+/// The MCP tool result of one call on `map`, with file access limited to `files`. Imported assets
+/// are added to `library`.
+pub fn call(
+    map: &mut dyn MapHost,
+    files: &Files,
+    library: &mut Arc<Library>,
+    name: &str,
+    args: &Value,
+) -> Value {
+    map.use_library(library);
+    match (Call {
+        map,
+        files,
+        library,
+    })
+    .run(name, args)
+    {
         Ok(Reply::Data(data)) => text_result(data.to_string(), false),
         Ok(Reply::Image(png, info)) => image_result(&png, "image/png", info.to_string()),
         Err(error) => text_result(error.to_string(), true),
@@ -161,8 +191,7 @@ pub fn camera_picture(
     mut info: Value,
 ) -> Result<Reply, String> {
     let args = view::ViewArgs::new(eye, target, fov_y, size);
-    let (picture, rendered) =
-        view::render(document.terrain(), &args).map_err(|error| error.to_string())?;
+    let (picture, rendered) = view::render(document, &args).map_err(|error| error.to_string())?;
     info["camera"] = rendered;
     let png = png_bytes(&picture).map_err(|error| error.to_string())?;
     Ok(Reply::Image(png, info))
@@ -171,6 +200,7 @@ pub fn camera_picture(
 struct Call<'a> {
     map: &'a mut dyn MapHost,
     files: &'a Files,
+    library: &'a mut Arc<Library>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +243,68 @@ struct TopArgs {
     max_x: Option<f64>,
     max_z: Option<f64>,
     size: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct ListAssetsArgs {
+    category: Option<atlascraft_core::asset::Category>,
+}
+
+#[derive(Deserialize)]
+struct ImportArgs {
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct AreaArgs {
+    min_x: Option<f64>,
+    min_z: Option<f64>,
+    max_x: Option<f64>,
+    max_z: Option<f64>,
+}
+
+/// The rules for new assets, as the repository documents them.
+const ASSET_GUIDE: &str = include_str!("../../../docs/asset-format.md");
+
+/// How `asset_import` applies the rules.
+const IMPORT_NOTES: &str = "\n## Importing\n\nPut model.glb and asset.json in a folder named like the id, \
+inside a read root, and call asset_import with that folder. Also checked: the lowest point is at y = 0 \
+(within 5 cm), the base is centred on x = z = 0, `height` matches the top of the model, the footprint \
+is a simple polygon of 3 to 32 points near the model, the model has no external files, and the files \
+are at most 64 KiB (asset.json) and 4 MiB (model.glb). Foundations have 1 500 triangles at most.\n";
+
+fn asset_json(asset: &Asset) -> Value {
+    let info = asset.info();
+    let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for point in &info.footprint {
+        for axis in 0..2 {
+            low[axis] = low[axis].min(point[axis]);
+            high[axis] = high[axis].max(point[axis]);
+        }
+    }
+    json!({
+        "id": info.id,
+        "name": info.name.get("en"),
+        "category": info.category,
+        "footprint_size_m": [round(high[0] - low[0]), round(high[1] - low[1])],
+        "height_m": round(info.height),
+        "terrain": info.terrain,
+        "foundation": info.foundation,
+        "triangles": asset.triangles().len(),
+    })
+}
+
+fn object_json(placed: &Placed) -> Value {
+    let object = &placed.object;
+    json!({
+        "id": object.id,
+        "asset": object.asset.id(),
+        "position": object.position,
+        "y": round(placed.y),
+        "yaw": object.yaw,
+        "adapt_terrain": object.adapt_terrain,
+        "foundation_depth_m": placed.foundation.as_ref().map(|f| round(f.depth)),
+    })
 }
 
 fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
@@ -276,18 +368,35 @@ impl Call<'_> {
                     .into_iter()
                     .enumerate()
                     .map(|(index, value)| match tools::command(value) {
-                        Ok(command @ Command::Stroke(_)) => Ok(command),
-                        Ok(_) => Err(ToolError::Invalid("a batch holds only stroke commands")),
+                        Ok(
+                            command @ (Command::Stroke(_)
+                            | Command::ObjectPlace { .. }
+                            | Command::ObjectMove { .. }
+                            | Command::ObjectRotate { .. }
+                            | Command::ObjectDelete { .. }),
+                        ) => Ok(command),
+                        Ok(_) => Err(ToolError::Invalid(
+                            "a batch holds only stroke and object commands",
+                        )),
                         Err(source) => Err(ToolError::BatchSyntax { index, source }),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 self.grouped(&commands)
             }
+            "asset_list" => Ok(Reply::Data(self.assets(&parse(args)?))),
+            "asset_guide" => Ok(Reply::Data(
+                json!({"guide": format!("{ASSET_GUIDE}{IMPORT_NOTES}")}),
+            )),
+            "asset_import" => self.import(&parse(args)?),
+            "object_place" | "object_move" | "object_rotate" | "object_delete" => {
+                self.edit_object(name, args)
+            }
+            "object_list" => self.objects(&parse(args)?),
             "undo" => self.history(&Command::Undo),
             "redo" => self.history(&Command::Redo),
             "render_top" => self.render_top(&parse(args)?),
             "render_view" => {
-                let (picture, info) = view::render(self.map.document().terrain(), &parse(args)?)?;
+                let (picture, info) = view::render(self.map.document(), &parse(args)?)?;
                 Ok(Reply::Image(png_bytes(&picture)?, info))
             }
             "camera_view" => self.map.camera_view().map_err(ToolError::Refused),
@@ -338,6 +447,7 @@ impl Call<'_> {
             "file": self.map.path().map(Path::display).map(|p| p.to_string()),
             "unsaved_changes": self.map.is_unsaved(),
             "painted": painted,
+            "objects": self.map.document().object_count(),
         })
     }
 
@@ -408,10 +518,17 @@ impl Call<'_> {
     /// Applies the commands as one undo step, or none of them.
     fn grouped(&mut self, commands: &[Command]) -> Result<Reply, ToolError> {
         self.map.execute(&Command::BeginGroup)?;
-        let mut changed = false;
+        let mut total = Changes::default();
+        let mut placed = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             match self.map.execute(command) {
-                Ok(changes) => changed |= !changes.chunks.is_empty(),
+                Ok(changes) => {
+                    if matches!(command, Command::ObjectPlace { .. }) {
+                        placed.extend(changes.objects.iter().next_back().copied());
+                    }
+                    total.chunks.extend(changes.chunks);
+                    total.objects.extend(changes.objects);
+                }
                 Err(source) => {
                     self.map.execute(&Command::RollbackGroup)?;
                     return Err(ToolError::Batch { index, source });
@@ -419,26 +536,144 @@ impl Call<'_> {
             }
         }
         self.map.execute(&Command::EndGroup)?;
-        Ok(self.changed(changed))
+        let mut reply = self.changed(&total);
+        if !placed.is_empty()
+            && let Reply::Data(data) = &mut reply
+        {
+            data["placed"] = json!(placed);
+        }
+        Ok(reply)
     }
 
     fn history(&mut self, command: &Command) -> Result<Reply, ToolError> {
         self.map.may_step(command).map_err(ToolError::Refused)?;
         let changes = self.map.execute(command)?;
-        Ok(self.changed(!changes.chunks.is_empty()))
+        Ok(self.changed(&changes))
     }
 
-    fn changed(&self, changed: bool) -> Reply {
-        Reply::Data(json!({"terrain_changed": changed, "map": self.summary()}))
+    fn changed(&self, changes: &Changes) -> Reply {
+        Reply::Data(json!({
+            "terrain_changed": !changes.chunks.is_empty(),
+            "objects_changed": changes.objects,
+            "map": self.summary(),
+        }))
+    }
+
+    /// One object command as one undo step.
+    fn edit_object(&mut self, name: &str, args: &Value) -> Result<Reply, ToolError> {
+        let mut fields: Map<String, Value> = parse(args)?;
+        fields.retain(|_, value| !value.is_null());
+        fields.insert("type".to_owned(), json!(name));
+        let command = tools::command(Value::Object(fields))?;
+        let changes = self.map.execute(&command)?;
+        let id = match command {
+            Command::ObjectMove { id, .. }
+            | Command::ObjectRotate { id, .. }
+            | Command::ObjectDelete { id } => Some(id),
+            // A new object has the highest id of all.
+            _ => self.map.document().objects().map(|o| o.id).max(),
+        };
+        let object = id.and_then(|id| self.map.document().placed(id));
+        Ok(Reply::Data(json!({
+            "id": id,
+            "object": object.as_ref().map(object_json),
+            "terrain_changed": !changes.chunks.is_empty(),
+        })))
+    }
+
+    fn assets(&self, args: &ListAssetsArgs) -> Value {
+        let document = self.map.document();
+        let mut ids: BTreeSet<&str> = self.library.assets().map(|a| a.id()).collect();
+        for object in document.objects() {
+            ids.insert(object.asset.id());
+            ids.extend(object.foundation.as_ref().map(|f| f.id()));
+        }
+        let assets: Vec<Value> = ids
+            .into_iter()
+            .filter_map(|id| document.asset(id))
+            .filter(|a| args.category.is_none_or(|c| a.info().category == c))
+            .map(|a| asset_json(a))
+            .collect();
+        let refused: Vec<Value> = self
+            .library
+            .problems()
+            .iter()
+            .map(|p| json!({"folder": p.folder, "problem": p.message}))
+            .collect();
+        json!({"assets": assets, "refused": refused})
+    }
+
+    fn import(&mut self, args: &ImportArgs) -> Result<Reply, ToolError> {
+        let folder = self.files.readable(&args.path)?;
+        let json = self
+            .files
+            .read(&folder.join("asset.json"), MAX_DESCRIPTION_BYTES)?;
+        let model = self
+            .files
+            .read(&folder.join("model.glb"), MAX_MODEL_BYTES)?;
+        let asset = Asset::new(json, model)?;
+        if folder.file_name().and_then(|n| n.to_str()) != Some(asset.id()) {
+            return Err(AssetError(vec![format!(
+                "the folder must be named like the id {:?}",
+                asset.id()
+            )])
+            .into());
+        }
+        if let Some(foundation) = &asset.info().foundation
+            && self
+                .map
+                .document()
+                .asset(foundation)
+                .is_none_or(|a| a.info().category != Category::Foundations)
+        {
+            return Err(CommandError::MissingFoundation(foundation.clone()).into());
+        }
+        let replaced = self.library.get(asset.id()).is_some();
+        let in_use = self.map.document().objects().any(|o| {
+            o.asset.id() == asset.id()
+                || o.foundation.as_ref().is_some_and(|f| f.id() == asset.id())
+        });
+        let mut report = asset_json(&asset);
+        Arc::make_mut(self.library).insert(Arc::new(asset))?;
+        self.map.use_library(self.library);
+        report["replaced"] = json!(replaced);
+        if in_use {
+            report["note"] = json!(
+                "objects on the map use this id and keep their version, as do new objects, until they are all deleted"
+            );
+        }
+        Ok(Reply::Data(json!({"imported": report})))
+    }
+
+    fn objects(&self, args: &AreaArgs) -> Result<Reply, ToolError> {
+        let within = match (args.min_x, args.min_z, args.max_x, args.max_z) {
+            (Some(x0), Some(z0), Some(x1), Some(z1)) => Some(([x0, z0], [x1, z1])),
+            (None, None, None, None) => None,
+            _ => return Err(ToolError::Invalid("give all four edges or none")),
+        };
+        let mut found = self.map.document().placements().filter(|p| {
+            within.is_none_or(|(min, max)| {
+                (0..2).all(|i| (min[i]..=max[i]).contains(&p.object.position[i]))
+            })
+        });
+        let objects: Vec<Value> = found
+            .by_ref()
+            .take(MAX_LISTED)
+            .map(|p| object_json(&p))
+            .collect();
+        Ok(Reply::Data(json!({
+            "objects": objects,
+            "not_listed": found.count(),
+        })))
     }
 
     fn render_top(&self, args: &TopArgs) -> Result<Reply, ToolError> {
-        let terrain = self.map.document().terrain();
+        let document = self.map.document();
+        let terrain = document.terrain();
         let (min, max) = match (args.min_x, args.min_z, args.max_x, args.max_z) {
             (Some(x0), Some(z0), Some(x1), Some(z1)) => ([x0, z0], [x1, z1]),
             (None, None, None, None) => {
-                let (min, max) =
-                    query::summary(terrain).map_or(([-64.0; 2], [64.0; 2]), |s| (s.min, s.max));
+                let (min, max) = view::extent(document).unwrap_or(([-64.0; 2], [64.0; 2]));
                 // A square around the painted ground with some sea.
                 let half = ((max[0] - min[0]).max(max[1] - min[1]) * 0.55).max(16.0);
                 let centre = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0];
@@ -457,7 +692,17 @@ impl Call<'_> {
                 .round()
                 .max(1.0)
         });
-        let picture = preview::top_down(terrain, min, max, pixels[0] as u32, pixels[1] as u32);
+        let mut picture = preview::top_down(terrain, min, max, pixels[0] as u32, pixels[1] as u32);
+        for placed in document.placements() {
+            let footprint: Vec<[f32; 2]> = placed
+                .object
+                .footprint()
+                .iter()
+                .map(|p| p.map(|c| c as f32))
+                .collect();
+            let color = view::category_color(placed.object.asset.info().category);
+            preview::draw_footprint(&mut picture, min, max, &footprint, color);
+        }
         let info = json!({
             "min_x": min[0], "min_z": min[1], "max_x": max[0], "max_z": max[1],
             "width": picture.width, "height": picture.height,
@@ -467,6 +712,9 @@ impl Call<'_> {
     }
 }
 
+/// Most objects in one answer of `object_list`.
+const MAX_LISTED: usize = 500;
+
 /// Centimetres are as precise as projects store heights.
 fn round(height: f32) -> f64 {
     (f64::from(height) * 100.0).round() / 100.0
@@ -474,7 +722,7 @@ fn round(height: f32) -> f64 {
 
 impl Backend for Session {
     fn call(&mut self, name: &str, args: &Value) -> Value {
-        call(&mut self.map, &self.files, name, args)
+        call(&mut self.map, &self.files, &mut self.library, name, args)
     }
 
     fn describe(&self) -> String {

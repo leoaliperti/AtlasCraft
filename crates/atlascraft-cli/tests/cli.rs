@@ -57,6 +57,89 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn assets_are_imported_placed_and_kept_with_the_project() {
+        let base = folders("objects");
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/library");
+        // A new asset made from a built-in one, and a broken copy of it.
+        for (folder, height) in [("my_bench", "0.97"), ("tall_bench", "9")] {
+            let to = base.join("read").join(folder);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::copy(library.join("bench/model.glb"), to.join("model.glb")).unwrap();
+            let json = std::fs::read(library.join("bench/asset.json")).unwrap();
+            let mut json: Value = serde_json::from_slice(&json).unwrap();
+            json["id"] = json!(folder);
+            json["height"] = json!(height.parse::<f64>().unwrap());
+            std::fs::write(to.join("asset.json"), json.to_string()).unwrap();
+        }
+        let read = |name: &str| json!({"path": base.join("read").join(name).to_str().unwrap()});
+        let ground = json!({"mode": "flatten", "height": 5, "radius": 40, "points": [[0, 0]]});
+        let results = mcp(
+            &base,
+            &[
+                ("brush_stroke", ground),
+                ("asset_guide", json!({})),
+                ("asset_import", read("tall_bench")),
+                ("asset_import", read("my_bench")),
+                ("asset_list", json!({})),
+                (
+                    "object_place",
+                    json!({"asset": "my_bench", "position": [3, 4]}),
+                ),
+                (
+                    "batch",
+                    json!({"commands": [
+                        {"type": "object_place", "asset": "house_small", "position": [-10, 0]},
+                        {"type": "object_rotate", "id": 1, "yaw": 450},
+                    ]}),
+                ),
+                // The second command fails, so the first is taken back.
+                (
+                    "batch",
+                    json!({"commands": [
+                        {"type": "object_delete", "id": 1},
+                        {"type": "object_delete", "id": 99},
+                    ]}),
+                ),
+                ("object_move", json!({"id": 1, "position": [6, 4]})),
+                ("map_save", json!({"path": "town.atlas"})),
+                ("map_new", json!({})),
+                ("map_open", json!({"path": "town.atlas"})),
+                ("object_list", json!({})),
+                ("render_top", json!({"size": 64})),
+                ("render_view", json!({"width": 96, "height": 64})),
+            ],
+        );
+        assert!(
+            data(&results[1])["guide"]
+                .as_str()
+                .unwrap()
+                .contains("footprint")
+        );
+        assert!(failed(&results[2]) && results[2].to_string().contains("height"));
+        data(&results[3]);
+        let ids: Vec<Value> = data(&results[4])["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].clone())
+            .collect();
+        assert!(ids.contains(&json!("my_bench")) && ids.contains(&json!("house_small")));
+        assert_eq!(data(&results[5])["object"]["y"], json!(5.0));
+        assert_eq!(data(&results[6])["placed"], json!([2]));
+        assert!(failed(&results[7]));
+        data(&results[8]);
+        data(&results[9]);
+        let objects = data(&results[12])["objects"].clone();
+        assert_eq!(objects.as_array().unwrap().len(), 2);
+        assert_eq!(objects[0]["asset"], json!("my_bench"));
+        assert_eq!(objects[0]["position"], json!([6.0, 4.0]));
+        assert_eq!(objects[0]["yaw"], json!(90.0));
+        for picture in &results[13..] {
+            assert_eq!(picture["content"][0]["mimeType"], "image/png", "{picture}");
+        }
+    }
+
     fn failed(result: &Value) -> bool {
         result["isError"] == true
     }

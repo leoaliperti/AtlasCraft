@@ -104,6 +104,57 @@ pub fn top_down(
     picture
 }
 
+/// Draws a polygon of world `[x, z]` positions on a picture made by [`top_down`] for the same
+/// area: filled, with a darker outline.
+pub fn draw_footprint(
+    picture: &mut Picture,
+    min: [f64; 2],
+    max: [f64; 2],
+    polygon: &[[f32; 2]],
+    color: [u8; 3],
+) {
+    let scale = [
+        f64::from(picture.width) / (max[0] - min[0]),
+        f64::from(picture.height) / (max[1] - min[1]),
+    ];
+    let points: Vec<[f64; 2]> = polygon
+        .iter()
+        .map(|p| [0, 1].map(|a| (f64::from(p[a]) - min[a]) * scale[a]))
+        .collect();
+    let edges = || points.iter().zip(points.iter().cycle().skip(1));
+    let rows = points.iter().fold([f64::MAX, f64::MIN], |r, p| {
+        [r[0].min(p[1]), r[1].max(p[1])]
+    });
+    let first = rows[0].floor().max(0.0) as i64;
+    let last = rows[1].ceil().min(f64::from(picture.height)) as i64;
+    for y in first..last {
+        let row = y as f64 + 0.5;
+        let mut crossings: Vec<f64> = edges()
+            .filter(|(a, b)| (a[1] > row) != (b[1] > row))
+            .map(|(a, b)| a[0] + (b[0] - a[0]) * (row - a[1]) / (b[1] - a[1]))
+            .collect();
+        crossings.sort_by(f64::total_cmp);
+        for pair in crossings.as_chunks::<2>().0 {
+            let [from, to] = pair.map(|x| x.round().clamp(0.0, f64::from(picture.width)) as i64);
+            for x in from..to {
+                blend(picture, x, y, color, 220);
+            }
+        }
+    }
+    let dark = color.map(|c| c / 3);
+    for (a, b) in edges() {
+        let length = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
+        // Far longer than the picture only if the polygon is mostly outside it.
+        let steps = length.ceil().clamp(1.0, 8192.0) as u32;
+        for i in 0..=steps {
+            let t = f64::from(i) / f64::from(steps);
+            let x = a[0] + (b[0] - a[0]) * t;
+            let y = a[1] + (b[1] - a[1]) * t;
+            blend(picture, x.floor() as i64, y.floor() as i64, dark, 255);
+        }
+    }
+}
+
 /// The first of 1, 2, 5, 10, 20, ... that is at least `wanted`.
 fn spacing(wanted: f64) -> f64 {
     let decade = 10f64.powf(wanted.max(1.0).log10().floor());

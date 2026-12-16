@@ -411,6 +411,7 @@ name = "atlascraft-core"
 version = "0.1.0"
 dependencies = [
  "craft-atomic",
+ "craft-mesh",
  "craft-zip",
  "glam",
  "serde",
@@ -1485,6 +1486,14 @@ dependencies = [
 name = "craft-media"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=27d416a82d102b606d95a57773459ca7e2b68862#27d416a82d102b606d95a57773459ca7e2b68862"
+
+[[package]]
+name = "craft-mesh"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=27d416a82d102b606d95a57773459ca7e2b68862#27d416a82d102b606d95a57773459ca7e2b68862"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "craft-metadata"

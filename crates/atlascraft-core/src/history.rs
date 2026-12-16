@@ -3,21 +3,36 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use crate::object::Object;
 use crate::terrain::{CHUNK_LEN, Chunk, ChunkKey};
 
 /// Default memory the undo and redo steps may use.
 pub(crate) const DEFAULT_BUDGET: usize = 256 * 1024 * 1024;
 
-/// Chunk versions to put back; `None` means the chunk did not exist.
-pub(crate) type Step = BTreeMap<ChunkKey, Option<Arc<Chunk>>>;
+/// Painted chunks and objects to put back; `None` means it did not exist.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Step {
+    pub(crate) chunks: BTreeMap<ChunkKey, Option<Arc<Chunk>>>,
+    pub(crate) objects: BTreeMap<u64, Option<Arc<Object>>>,
+}
+
+impl Step {
+    fn is_empty(&self) -> bool {
+        self.chunks.is_empty() && self.objects.is_empty()
+    }
+}
 
 fn bytes(step: &Step) -> usize {
-    step.values()
+    let chunks: usize = step
+        .chunks
+        .values()
         .map(|chunk| {
             let heights = chunk.as_ref().map_or(0, |_| CHUNK_LEN * size_of::<f32>());
             heights + size_of::<(ChunkKey, Option<Arc<Chunk>>)>()
         })
-        .sum()
+        .sum();
+    // Assets are shared with the map and the library.
+    chunks + step.objects.len() * size_of::<(u64, Object)>()
 }
 
 #[derive(Clone, Debug)]
@@ -45,17 +60,20 @@ impl History {
     /// Opens a group. Returns false if one is open already.
     pub(crate) fn begin_group(&mut self) -> bool {
         let opened = self.group.is_none();
-        self.group.get_or_insert_with(Step::new);
+        self.group.get_or_insert_with(Step::default);
         opened
     }
 
     /// Records a change, given the versions it replaced.
     pub(crate) fn record(&mut self, before: Step) {
         match &mut self.group {
-            // The group keeps the oldest version of each chunk.
+            // The group keeps the oldest version of each chunk and object.
             Some(group) => {
-                for (key, chunk) in before {
-                    group.entry(key).or_insert(chunk);
+                for (key, chunk) in before.chunks {
+                    group.chunks.entry(key).or_insert(chunk);
+                }
+                for (id, object) in before.objects {
+                    group.objects.entry(id).or_insert(object);
                 }
             }
             None => self.push(before),

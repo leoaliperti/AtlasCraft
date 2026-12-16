@@ -21,6 +21,30 @@ pub const MAX_POINTS: usize = 10_000;
 pub enum Command {
     /// Paint with a brush.
     Stroke(Stroke),
+    /// Put an asset on the map.
+    ObjectPlace {
+        /// Asset id.
+        asset: String,
+        /// World position `[x, z]` in metres.
+        position: [f64; 2],
+        /// Degrees around +Y: 0 faces +Z, 90 faces +X.
+        #[serde(default)]
+        yaw: f64,
+        /// Whether the object may change the ground.
+        #[serde(default = "adapts")]
+        adapt_terrain: bool,
+    },
+    ObjectMove {
+        id: u64,
+        position: [f64; 2],
+    },
+    ObjectRotate {
+        id: u64,
+        yaw: f64,
+    },
+    ObjectDelete {
+        id: u64,
+    },
     /// Start collecting the following commands into one undo step (a drag, an agent batch).
     BeginGroup,
     /// Close the group.
@@ -29,6 +53,10 @@ pub enum Command {
     RollbackGroup,
     Undo,
     Redo,
+}
+
+fn adapts() -> bool {
+    true
 }
 
 /// What a brush does to the samples under it.
@@ -103,9 +131,24 @@ pub enum CommandError {
     NothingToUndo,
     #[error("nothing to redo")]
     NothingToRedo,
+    #[error("there is no asset {0:?}")]
+    UnknownAsset(String),
+    #[error("there is no object {0}")]
+    UnknownObject(u64),
+    #[error("the foundation asset {0:?} is missing or is not a foundation")]
+    MissingFoundation(String),
+    #[error("{0:?} is a foundation; it comes with the asset that stands on it")]
+    FoundationAlone(String),
+    #[error("the map cannot hold more objects")]
+    TooManyObjects,
 }
 
-fn within(name: &'static str, value: f64, min: f64, max: f64) -> Result<(), CommandError> {
+pub(crate) fn within(
+    name: &'static str,
+    value: f64,
+    min: f64,
+    max: f64,
+) -> Result<(), CommandError> {
     if !value.is_finite() {
         Err(CommandError::NotFinite(name))
     } else if value < min || value > max {

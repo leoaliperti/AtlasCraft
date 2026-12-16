@@ -4,7 +4,7 @@
 //! `x, z`: caves and placed objects answer the same questions as the terrain does. Several
 //! colliders are combined by putting them in a slice or an array.
 
-use atlascraft_core::Terrain;
+use atlascraft_core::{Solid, Terrain};
 use glam::{Vec2, Vec3};
 
 /// A surface that can be stood on.
@@ -121,6 +121,43 @@ impl Collider for Terrain {
         std::iter::once(centre)
             .chain(rim)
             .any(|p| self.height_at(p.x, p.y).is_some_and(|h| h > top))
+    }
+}
+
+/// Distance from `p` to the prism's polygon, 0 inside it.
+fn reach(polygon: &[[f32; 2]], p: Vec2) -> f32 {
+    let mut inside = false;
+    let mut nearest = f32::INFINITY;
+    for (&a, &b) in polygon.iter().zip(polygon.iter().cycle().skip(1)) {
+        let (a, b) = (Vec2::from(a), Vec2::from(b));
+        let (ab, ap) = (b - a, p - a);
+        let t = (ap.dot(ab) / ab.length_squared().max(f32::MIN_POSITIVE)).clamp(0.0, 1.0);
+        nearest = nearest.min(ap.distance(ab * t));
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + ab.x * (p.y - a.y) / ab.y {
+            inside = !inside;
+        }
+    }
+    if inside { 0.0 } else { nearest }
+}
+
+/// Placed objects: get them from [`atlascraft_core::Document::solids`] and combine them with the
+/// terrain, as in `[terrain, &Sea, &solids.as_slice()]`.
+impl Collider for Solid {
+    fn floor(&self, x: f32, z: f32, max_y: f32) -> Option<Surface> {
+        (self.top <= max_y && reach(&self.polygon, Vec2::new(x, z)) <= 0.0).then_some(Surface {
+            height: self.top,
+            normal: Vec3::Y,
+        })
+    }
+
+    fn ceiling(&self, x: f32, z: f32, min_y: f32) -> Option<f32> {
+        (self.bottom > min_y && reach(&self.polygon, Vec2::new(x, z)) <= 0.0).then_some(self.bottom)
+    }
+
+    fn blocks(&self, body: &Body) -> bool {
+        self.top > body.feet.y + body.step
+            && self.bottom < body.feet.y + body.height
+            && reach(&self.polygon, Vec2::new(body.feet.x, body.feet.z)) <= body.radius
     }
 }
 

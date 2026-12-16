@@ -59,10 +59,10 @@ fn hostile_files_are_refused_without_panicking() {
     ] {
         assert!(load(&[("project.json", manifest), (name, data)]).is_err());
     }
-    let newer: &[u8] = br#"{"format":"atlascraft-project","version":2}"#;
+    let newer: &[u8] = br#"{"format":"atlascraft-project","version":3}"#;
     assert!(matches!(
         load(&[("project.json", newer)]),
-        Err(ProjectError::Version(2))
+        Err(ProjectError::Version(3))
     ));
     assert!(load(&[("chunks/0_0.bin", &chunk)]).is_err());
 

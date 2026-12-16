@@ -187,7 +187,14 @@ impl Shell {
         }
         let before = self.session.revision();
         let busy = self.files.busy();
-        let called = agents::answer(&request, &mut self.session, &self.view, self.brush, busy);
+        let called = agents::answer(
+            &request,
+            &mut self.session,
+            &self.view,
+            self.brush,
+            busy,
+            &mut self.agents.library,
+        );
         if let Some(name) = called {
             self.agents.last_call = Some(name);
         }

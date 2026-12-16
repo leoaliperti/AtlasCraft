@@ -14,8 +14,9 @@ mod view;
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use atlascraft_core::{CellSize, Command as MapCommand, CommandError, Document, Settings};
+use atlascraft_core::{CellSize, Command as MapCommand, CommandError, Document, Library, Settings};
 use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -47,8 +48,9 @@ enum Action {
     ///
     /// The script is a JSON array of commands (or an object with a "commands" array), for example
     /// [{"type":"stroke","mode":"raise","radius":8,"hardness":0.5,"shape":"circle",
-    /// "strength":1,"points":[[0,0],[20,5]]}]. Command types: stroke, begin_group, end_group,
-    /// rollback_group, undo, redo. Nothing is saved unless every command succeeds.
+    /// "strength":1,"points":[[0,0],[20,5]]}]. Command types: stroke, object_place, object_move,
+    /// object_rotate, object_delete, begin_group, end_group, rollback_group, undo, redo. Nothing
+    /// is saved unless every command succeeds.
     Run(RunArgs),
 }
 
@@ -67,6 +69,10 @@ struct McpArgs {
     /// Never use the open window; work on a map of this process.
     #[arg(long)]
     headless: bool,
+    /// Folder of the built-in assets [default: $ATLASCRAFT_LIBRARY, else assets/library beside
+    /// the program or above it]. The open window uses its own.
+    #[arg(long, value_name = "DIR")]
+    library: Option<PathBuf>,
     #[command(flatten)]
     roots: Roots,
 }
@@ -93,6 +99,10 @@ struct RunArgs {
     /// Print the result as JSON.
     #[arg(long)]
     json: bool,
+    /// Folder of the built-in assets [default: $ATLASCRAFT_LIBRARY, else assets/library beside
+    /// the program or above it].
+    #[arg(long, value_name = "DIR")]
+    library: Option<PathBuf>,
     #[command(flatten)]
     roots: Roots,
 }
@@ -163,7 +173,9 @@ pub fn run(
 
 fn serve(args: &McpArgs, input: impl BufRead, output: impl Write) -> Result<(), CliError> {
     let Roots { read, write } = &args.roots;
-    let session = session::Session::new(Files::confined(read, write)?);
+    let files = Files::confined(read, write)?;
+    let library = Arc::new(Library::builtin(args.library.as_deref()));
+    let session = session::Session::new(files, library);
     // Without a data folder no window can be found either.
     match link::agents_dir().filter(|_| !args.headless) {
         Some(dir) => {
@@ -204,6 +216,7 @@ fn apply(args: &RunArgs, mut out: impl Write) -> Result<(), CliError> {
             cell_size: args.cell_size.unwrap_or_default(),
         }),
     };
+    document.set_library(Arc::new(Library::builtin(args.library.as_deref())));
     let mut open = false;
     for (index, command) in commands.iter().enumerate() {
         document

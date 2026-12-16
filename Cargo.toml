@@ -12,6 +12,7 @@ rust-version = "1.95"
 clap = { version = "4", features = ["derive"] }
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862", features = ["agents"] }
 craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
+craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862", default-features = false, features = ["gltf"] }
 craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }

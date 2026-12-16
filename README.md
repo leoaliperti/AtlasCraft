@@ -50,6 +50,12 @@ To let the agent work on the map you have open, turn on **Allow agents** in the 
 
 Without an open window that allows agents, or with `--headless`, the agent works on a map of its own.
 
+### Objects
+
+Agents place houses, trees, cars and other assets with `asset_list` and `object_place`, `object_move`, `object_rotate`, `object_delete` and `object_list`, alone or inside `batch`. Changes an object makes to the ground are undone when it is moved or deleted. New assets follow [docs/asset-format.md](docs/asset-format.md) (`asset_guide`) and are added with `asset_import`; a project embeds the assets it uses. The built-in library is `assets/library`, found beside the program or above it; `--library <dir>` or `ATLASCRAFT_LIBRARY` override it.
+
+The window does not draw objects yet: it shows what they do to the ground, and the agent's pictures show the objects.
+
 ## License
 
 [Apache-2.0](LICENSE).

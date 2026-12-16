@@ -1,6 +1,6 @@
 //! Behaviour of the character on small maps built with the editing commands.
 
-use atlascraft_core::{Command, Document, Mode as Paint, Shape, Stroke, Terrain};
+use atlascraft_core::{Command, Document, Mode as Paint, Shape, Solid, Stroke, Terrain};
 use atlascraft_player::{Body, Collider, HEIGHT, Input, Mode, Player, Sea, Surface};
 use glam::Vec3;
 
@@ -230,4 +230,24 @@ fn other_colliders_can_be_walked_under_and_bumped_into() {
         assert_eq!(player.feet().x > 9.0, passes, "{}", player.feet());
         assert!((player.feet().y - 1.0).abs() < 0.01, "{}", player.feet());
     }
+}
+
+#[test]
+fn placed_objects_are_bumped_into_and_stood_on() {
+    let flat = strip(20, |_| 1.0);
+    let solids = [Solid {
+        polygon: vec![[8.0, -4.0], [12.0, -4.0], [12.0, 4.0], [8.0, 4.0]],
+        bottom: 1.0,
+        top: 4.0,
+    }];
+    let world: [&dyn Collider; 2] = [flat.terrain(), &solids];
+    let mut player = Player::spawn(&world[..1], 2.0, 0.0, EAST);
+    run(&mut player, &world, AHEAD, 3.0, 60.0);
+    assert!(
+        player.feet().x < 8.0 && player.feet().x > 7.0,
+        "{}",
+        player.feet()
+    );
+    let on_top = Player::spawn(&world, 10.0, 0.0, EAST);
+    assert_eq!(on_top.feet().y, 4.0);
 }

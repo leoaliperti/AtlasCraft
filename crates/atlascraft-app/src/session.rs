@@ -109,6 +109,10 @@ impl Session {
     }
 
     /// The map as it is now was written to `path`.
+    pub fn use_library(&mut self, library: &std::sync::Arc<atlascraft_core::Library>) {
+        self.document.set_library(library.clone());
+    }
+
     pub fn saved(&mut self, path: PathBuf) {
         self.path = Some(path);
         self.saved_revision = self.revision;
@@ -163,7 +167,7 @@ impl Session {
     /// The one path by which the open map changes, for the user and for agents.
     pub fn execute(&mut self, command: &Command) -> Result<Changes, CommandError> {
         let changes = self.document.execute(command)?;
-        if !changes.chunks.is_empty() {
+        if !changes.is_empty() {
             self.revision += 1;
             self.group_changed = true;
         }

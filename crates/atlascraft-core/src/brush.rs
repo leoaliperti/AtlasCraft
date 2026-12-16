@@ -29,6 +29,7 @@ pub(crate) fn paint(
     stroke: &Stroke,
     previous: Option<&Tail>,
     touched: &mut BTreeSet<ChunkKey>,
+    surface: &Terrain,
 ) -> Result<Tail, CommandError> {
     stroke.validate()?;
     let previous = match stroke.continues {
@@ -60,8 +61,9 @@ pub(crate) fn paint(
 
     let target = match previous {
         Some(tail) => tail.target,
+        // What the user sees under the first point, which an object may have levelled.
         None => stroke.height.unwrap_or_else(|| {
-            terrain
+            surface
                 .height_at(last[0] as f32, last[1] as f32)
                 .unwrap_or(0.0)
         }),

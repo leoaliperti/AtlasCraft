@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
+use atlascraft_core::asset::Category;
 use atlascraft_core::preview::{Picture, SEA_COLOR, surface_color};
-use atlascraft_core::{Terrain, query};
+use atlascraft_core::{Document, Placed, Terrain, query, to_world};
 use craft_raster3d::{
     Camera, Limits, Material, Projection, RenderError, Scene, Vertex, linear_to_srgb,
     srgb_to_linear, try_render_cpu,
@@ -54,6 +55,36 @@ impl ViewArgs {
     }
 }
 
+/// Most model triangles drawn; maps with more show boxes.
+const MAX_MODEL_TRIANGLES: usize = 400_000;
+
+/// Colour of an asset category in pictures.
+pub(crate) fn category_color(category: Category) -> [u8; 3] {
+    match category {
+        Category::Buildings => [196, 92, 72],
+        Category::Vegetation => [36, 92, 40],
+        Category::Street => [236, 196, 64],
+        Category::Vehicles => [64, 112, 208],
+        Category::Nature => [120, 116, 108],
+        Category::Foundations => [150, 110, 90],
+    }
+}
+
+/// Lowest and highest `[x, z]` of the painted ground and the objects, if there are any.
+pub(crate) fn extent(document: &Document) -> Option<([f64; 2], [f64; 2])> {
+    let painted = query::summary(document.terrain()).map(|s| (s.min, s.max));
+    document
+        .objects()
+        .flat_map(|o| o.footprint())
+        .fold(painted, |found, p| {
+            let (min, max) = found.unwrap_or((p, p));
+            Some((
+                [min[0].min(p[0]), min[1].min(p[1])],
+                [max[0].max(p[0]), max[1].max(p[1])],
+            ))
+        })
+}
+
 /// Triangles of one flat colour each.
 #[derive(Default)]
 struct Mesh {
@@ -83,6 +114,67 @@ impl Mesh {
                 material,
                 ..Vertex::default()
             });
+        }
+    }
+
+    /// An upright box between two heights over the corners of a polygon, shaded by face.
+    fn prism(&mut self, polygon: &[[f64; 2]], bottom: f32, top: f32, color: [u8; 3]) {
+        let at = |p: [f64; 2], y: f32| Vec3::new(p[0] as f32, y, p[1] as f32);
+        let shade = |factor: u16| color.map(|c| (u16::from(c) * factor / 100).min(255) as u8);
+        let first = polygon.first().copied().unwrap_or_default();
+        for pair in polygon.windows(2) {
+            if let &[a, b] = pair {
+                // A fan covers the convex footprints that assets normally have.
+                self.triangle([at(first, top), at(a, top), at(b, top)], shade(115));
+            }
+        }
+        for (i, (&a, &b)) in polygon
+            .iter()
+            .zip(polygon.iter().cycle().skip(1))
+            .enumerate()
+        {
+            let side = shade(if i % 2 == 0 { 85 } else { 65 });
+            self.triangle([at(a, bottom), at(b, bottom), at(b, top)], side);
+            self.triangle([at(a, bottom), at(b, top), at(a, top)], side);
+        }
+    }
+
+    /// The model of an object, or a box over its footprint, and its foundation.
+    fn object(&mut self, placed: &Placed, model: bool) {
+        let object = &placed.object;
+        let info = object.asset.info();
+        if model {
+            for triangle in object.asset.triangles() {
+                let corners = triangle.corners.map(|[x, y, z]| {
+                    let [wx, wz] = to_world(object.position, object.yaw, [x, z]);
+                    Vec3::new(wx as f32, placed.y + y, wz as f32)
+                });
+                let [a, b, c] = corners;
+                let normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
+                let sun = Vec3::new(-1.0, 1.4, -1.0).normalize();
+                let light = 0.55 + 0.55 * normal.dot(sun).max(0.0);
+                let color = triangle
+                    .color
+                    .map(|c| (f32::from(c) * light).clamp(0.0, 255.0) as u8);
+                self.triangle(corners, color);
+            }
+        } else {
+            let color = category_color(info.category);
+            let top = placed.y + info.height;
+            self.prism(&object.footprint(), placed.y, top, color);
+        }
+        if let Some(foundation) = &placed.foundation
+            && foundation.depth > 0.0
+        {
+            // The unit block of the foundation asset, scaled to the footprint's box.
+            for triangle in foundation.asset.triangles() {
+                let corners = triangle.corners.map(|[x, y, z]| {
+                    let local = [x * foundation.size[0], z * foundation.size[1]];
+                    let [wx, wz] = to_world(foundation.centre, foundation.yaw, local);
+                    Vec3::new(wx as f32, foundation.top + y * foundation.depth, wz as f32)
+                });
+                self.triangle(corners, triangle.color);
+            }
         }
     }
 
@@ -136,7 +228,8 @@ impl Mesh {
     }
 }
 
-pub fn render(terrain: &Terrain, args: &ViewArgs) -> Result<(Picture, Value), ViewError> {
+pub fn render(document: &Document, args: &ViewArgs) -> Result<(Picture, Value), ViewError> {
+    let terrain = document.terrain();
     let width = args.width.unwrap_or(960);
     let height = args.height.unwrap_or(640);
     let fov_y = args.fov_y.unwrap_or(50.0);
@@ -148,7 +241,7 @@ pub fn render(terrain: &Terrain, args: &ViewArgs) -> Result<(Picture, Value), Vi
     }
     let cell = f64::from(terrain.cell_size());
     let summary = query::summary(terrain);
-    let (min, max) = summary.map_or(([-64.0; 2], [64.0; 2]), |s| (s.min, s.max));
+    let (min, max) = self::extent(document).unwrap_or(([-64.0; 2], [64.0; 2]));
     let extent = (max[0] - min[0]).max(max[1] - min[1]).max(32.0);
     let (eye, target) = match (args.eye, args.target) {
         (Some(eye), Some(target)) => (eye, target),
@@ -187,6 +280,16 @@ pub fn render(terrain: &Terrain, args: &ViewArgs) -> Result<(Picture, Value), Vi
             [sample(max[0]), sample(max[1])],
             step,
         );
+    }
+    let mut budget = MAX_MODEL_TRIANGLES;
+    let mut boxes = 0;
+    for placed in document.placements() {
+        let left = budget.checked_sub(placed.object.asset.triangles().len());
+        match left {
+            Some(left) => budget = left,
+            None => boxes += 1,
+        }
+        mesh.object(&placed, left.is_some());
     }
     // The sea reaches far enough to meet the horizon.
     let reach = (extent + distance).max(2000.0) as f32 * 20.0;
@@ -243,6 +346,7 @@ pub fn render(terrain: &Terrain, args: &ViewArgs) -> Result<(Picture, Value), Vi
     let info = json!({
         "eye": eye, "target": target, "fov_y": fov_y,
         "terrain_sampled_every_m": f64::from(step) * cell,
+        "objects_drawn_as_boxes": boxes,
     });
     Ok((picture, info))
 }

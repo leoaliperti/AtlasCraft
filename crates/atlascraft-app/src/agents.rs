@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use atlascraft_cli::files::Files;
 use atlascraft_cli::link::{APP, TOOL_METHOD, ToolCall};
 use atlascraft_cli::session::{self, MapHost, Reply, camera_picture};
-use atlascraft_core::{Changes, Command, CommandError, Document};
+use atlascraft_core::{Changes, Command, CommandError, Document, Library};
 use craft_control::agents::{
     Connection, TOKEN_FILE, find_window, remove_connection, remove_stale_connection,
     write_connection,
@@ -30,7 +30,11 @@ const ALLOW: &str = "allow_agents";
 /// Longest request line.
 const MAX_LINE: usize = 4 * 1024 * 1024;
 /// The tools that only look, which stay usable while the user is asked something.
-const LOOKING: [&str; 5] = [
+const LOOKING: [&str; 9] = [
+    "asset_list",
+    "asset_guide",
+    "asset_import",
+    "object_list",
     "map_summary",
     "map_heights",
     "render_top",
@@ -92,6 +96,8 @@ pub struct Agents {
     pub error: Option<String>,
     /// The tool called last since agents were allowed.
     pub last_call: Option<String>,
+    /// The assets agents can place, read on their first call.
+    pub library: Option<Arc<Library>>,
 }
 
 impl Agents {
@@ -117,6 +123,7 @@ impl Agents {
             held: None,
             error: None,
             last_call: None,
+            library: None,
         };
         if allowed {
             agents.apply(true);
@@ -240,6 +247,10 @@ impl MapHost for Open<'_> {
         self.session.execute(command)
     }
 
+    fn use_library(&mut self, library: &Arc<Library>) {
+        self.session.use_library(library);
+    }
+
     fn path(&self) -> Option<&std::path::Path> {
         self.session.path()
     }
@@ -304,6 +315,7 @@ pub fn answer(
     view: &MapView,
     brush: Brush,
     busy: bool,
+    library: &mut Option<Arc<Library>>,
 ) -> Option<String> {
     // Cancelled by the client while it waited.
     if !request.ticket.take() {
@@ -336,7 +348,8 @@ pub fn answer(
         view,
         brush,
     };
-    let result = session::call(&mut map, &files, &call.name, &call.args);
+    let library = library.get_or_insert_with(|| Arc::new(Library::builtin(None)));
+    let result = session::call(&mut map, &files, library, &call.name, &call.args);
     map.session.set_agent(false);
     let _ = request.reply.send(json!({"ok": true, "result": result}));
     Some(call.name)

@@ -20,7 +20,10 @@ level is y = 0. A map starts empty (void); paint it to make ground, and whatever
 sea. Ground below 0 is under water. Coordinates may be negative; the map reaches 100000 m from \
 the origin and heights 10000 m from sea level.
 
-Workflow: map_new or map_open, then brush_stroke or batch, check with render_top, render_view, \
+Objects (houses, trees, cars...) come from asset_list and are placed with object_place; new ones \
+are made following asset_guide and added with asset_import.
+
+Workflow: map_new or map_open, then brush_stroke, object_place or batch, check with render_top, render_view, \
 map_summary and map_heights, then map_save. Changes are only kept on disk by map_save.
 
 When the AtlasCraft window is open and allows agents, the tools act on the map the user sees and \
@@ -90,16 +93,36 @@ fn stroke_properties() -> Value {
     })
 }
 
+/// The properties of the object commands, shared by the object tools and `batch`.
+fn object_properties() -> Value {
+    json!({
+        "asset": {"type": "string", "description": "Asset id, from asset_list."},
+        "id": {"type": "integer", "minimum": 1, "description": "Object id, from object_place or object_list."},
+        "position": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
+            "description": "World position [x, z] of the object's origin (centre of its base), metres. Its height follows from the ground."},
+        "yaw": {"type": "number", "description": "Degrees around the vertical axis: 0 the front faces south (+Z), 90 east (+X), 180 north, 270 west. Default 0."},
+        "adapt_terrain": {"type": "boolean", "description": "Let the object level or cut the ground under it, as its asset says; moving or deleting it restores the ground. Default true."},
+    })
+}
+
+fn only(names: &[&str]) -> Value {
+    let mut all = object_properties();
+    if let Some(map) = all.as_object_mut() {
+        map.retain(|name, _| names.contains(&name.as_str()));
+    }
+    all
+}
+
 fn batch_schema() -> Value {
-    let mut stroke = stroke_properties();
-    stroke["type"] = json!({"type": "string", "enum": ["stroke"]});
-    stroke["continues"] = json!({"type": "boolean", "description": "Goes on from the previous command, a stroke with the same brush. Default false."});
-    let items = object(
-        stroke,
-        &[
-            "type", "mode", "points", "radius", "hardness", "shape", "strength",
-        ],
-    );
+    let mut properties = stroke_properties();
+    if let (Some(all), Value::Object(more)) = (properties.as_object_mut(), object_properties()) {
+        all.extend(more);
+    }
+    properties["type"] = json!({"type": "string",
+        "enum": ["stroke", "object_place", "object_move", "object_rotate", "object_delete"],
+        "description": "stroke needs mode, points, radius, hardness, shape, strength. object_place needs asset and position (yaw, adapt_terrain optional). object_move needs id and position, object_rotate id and yaw, object_delete id."});
+    properties["continues"] = json!({"type": "boolean", "description": "Stroke only: goes on from the previous command, a stroke with the same brush. Default false."});
+    let items = object(properties, &["type"]);
     object(
         json!({"commands": {"type": "array", "minItems": 1, "maxItems": MAX_BATCH, "items": items,
             "description": "Commands applied in order."}}),
@@ -200,9 +223,84 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "batch",
             "Batch of commands",
-            "Apply several commands as one undo step. If any is refused, none is applied.",
+            "Apply several brush strokes and object commands as one undo step. If any is refused, none is applied.",
             batch_schema(),
             Effect::Edits,
+        ),
+        tool(
+            "asset_list",
+            "List assets",
+            "The assets that can be placed: the built-in library, the ones imported with asset_import and those the map's objects use. Sizes are in metres. Also lists library folders that were refused.",
+            object(
+                json!({"category": {"type": "string",
+                    "enum": ["buildings", "vegetation", "street", "vehicles", "nature", "foundations"],
+                    "description": "Only this category."}}),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "asset_guide",
+            "Asset rules",
+            "The rules a new asset (model.glb and asset.json) must follow. Read this before making one for asset_import.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "asset_import",
+            "Import asset",
+            "Check an asset folder (model.glb and asset.json, named like the asset's id) and add it to the assets that can be placed. Every problem found is reported so it can be fixed. An imported asset lasts until this program closes; once placed it is saved inside the project. Objects already placed keep the version they have.",
+            object(
+                json!({"path": path("The asset folder, inside a read root; relative paths start at the first write root.")}),
+                &["path"],
+            ),
+            Effect::Files,
+        ),
+        tool(
+            "object_place",
+            "Place object",
+            "Put an asset on the map (one undo step). Returns the object with its id and height.",
+            object(
+                only(&["asset", "position", "yaw", "adapt_terrain"]),
+                &["asset", "position"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "object_move",
+            "Move object",
+            "Move an object; the ground it had changed is restored.",
+            object(only(&["id", "position"]), &["id", "position"]),
+            Effect::Edits,
+        ),
+        tool(
+            "object_rotate",
+            "Rotate object",
+            "Turn an object to a yaw angle (absolute, not added).",
+            object(only(&["id", "yaw"]), &["id", "yaw"]),
+            Effect::Edits,
+        ),
+        tool(
+            "object_delete",
+            "Delete object",
+            "Remove an object; the ground it had changed is restored.",
+            object(only(&["id"]), &["id"]),
+            Effect::Edits,
+        ),
+        tool(
+            "object_list",
+            "List objects",
+            "The objects on the map with id, asset, position, height y and yaw.",
+            object(
+                json!({
+                    "min_x": number("West edge, metres. Give all four edges or none."),
+                    "min_z": number("North edge, metres."),
+                    "max_x": number("East edge, metres."),
+                    "max_z": number("South edge, metres."),
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
         ),
         tool(
             "undo",
