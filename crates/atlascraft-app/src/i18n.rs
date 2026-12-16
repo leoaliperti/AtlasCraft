@@ -85,6 +85,7 @@ mod tests {
             include_str!("nature.rs"),
             include_str!("way.rs"),
             include_str!("selection_bar.rs"),
+            include_str!("export.rs"),
         ]
         .into_iter()
         .flat_map(literals);
@@ -93,6 +94,15 @@ mod tests {
             .map(|tool| tool.name)
             .chain(crate::shell::BRUSH_OPTIONS)
             .chain(["Walk", "Fly"])
+            .chain([
+                "Export map",
+                "Folder",
+                "Files written",
+                "Objects",
+                "Roads",
+                "The ground was simplified to one vertex every {n} samples.",
+                "The map is larger than the largest Landscape: heights were resampled to {n} m per quad.",
+            ])
             .chain(crate::asset_panel::CATEGORIES.map(|(_, name)| name))
             .chain([crate::view::PAINT_REFUSED, crate::view::OBJECT_REFUSED, crate::view::ROAD_REFUSED])
             .chain(["Smooth curve", "Sharp corner", "Delete point", "Delete stretch", "A stretch of road would be too short or too long"])

@@ -124,15 +124,22 @@ impl Exports {
         args: Value,
         reply: Sender<Value>,
     ) -> Result<(), std::io::Error> {
+        self.spawn(move || {
+            let result = session::export_call(&document, &files, &args);
+            // The client is gone if this fails.
+            let _ = reply.send(json!({"ok": true, "result": result}));
+        })
+    }
+
+    /// Runs one export, an agent's or the user's, after those already running.
+    pub fn spawn(&mut self, job: impl FnOnce() + Send + 'static) -> Result<(), std::io::Error> {
         let turn = Arc::clone(&self.turn);
         let export = std::thread::Builder::new()
             .name("export".to_owned())
             .spawn(move || {
                 // It guards nothing that a failed export could leave half changed.
                 let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
-                let result = session::export_call(&document, &files, &args);
-                // The client is gone if this fails.
-                let _ = reply.send(json!({"ok": true, "result": result}));
+                job();
             })?;
         self.running.retain(|export| !export.is_finished());
         self.running.push(export);

@@ -16,6 +16,8 @@ use craft::ui::dialog::Prompt;
 use craft::ui::sections::{DialogRole, FooterButton};
 use eframe::egui::{self, Ui};
 
+use crate::agents::Exports;
+use crate::export::Export;
 use crate::i18n::Translator;
 use crate::session::Session;
 
@@ -58,6 +60,8 @@ pub struct Files {
     question: Option<Next>,
     recovery: Option<Recovery>,
     quitting: bool,
+    /// The Export button, with its question and its dialogs.
+    pub export: Export,
     /// The last thing to tell the user, already translated.
     pub message: Option<String>,
 }
@@ -88,6 +92,7 @@ impl Files {
             question: None,
             recovery,
             quitting: false,
+            export: Export::new(context),
             message,
         }
     }
@@ -97,6 +102,7 @@ impl Files {
         self.question.is_some()
             || self.dialogs.is_open()
             || self.dialogs.queued() > 0
+            || self.export.busy()
             || self
                 .recovery
                 .as_ref()
@@ -267,6 +273,7 @@ impl Files {
         ui: &mut Ui,
         window: &eframe::Frame,
         session: &mut Session,
+        exports: &mut Exports,
         t: &Translator,
     ) {
         let context = ui.ctx().clone();
@@ -275,6 +282,11 @@ impl Files {
         }
         self.ask_unsaved(ui, session, t);
         self.offer_recovery(ui, session, t);
+        // One question at a time.
+        if self.question.is_none() {
+            self.export
+                .show(ui, window, session, exports, t, &mut self.message);
+        }
         self.dialogs.show_pending(Some(window));
         self.autosave(&context, session, t);
     }

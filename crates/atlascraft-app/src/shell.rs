@@ -106,6 +106,7 @@ enum Action {
     File(Next),
     Save,
     SaveAs,
+    Export,
     Undo,
     Redo,
 }
@@ -340,8 +341,13 @@ impl Shell {
                 }
             })
             .show(ui, self);
-        self.files
-            .show(ui, window, &mut self.session, &self.translator);
+        self.files.show(
+            ui,
+            window,
+            &mut self.session,
+            &mut self.agents.exports,
+            &self.translator,
+        );
         self.update_title(ui.ctx());
         before != self.translator.lang()
     }
@@ -372,6 +378,7 @@ impl Shell {
             Action::File(next) => files.request(next, session, context, translator),
             Action::Save => files.save(session, None, context, translator),
             Action::SaveAs => files.save_as(session, None, translator),
+            Action::Export => files.export.open(translator, &mut files.message),
             // An empty history is not worth a message.
             Action::Undo => {
                 if session.undo().is_ok() {
@@ -537,6 +544,7 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
             Action::File(Next::Open),
         ),
         ("save", t.t("Save (Ctrl+S)"), Action::Save),
+        ("export", t.t("Export map"), Action::Export),
         ("undo", t.t("Undo (Ctrl+Z)"), Action::Undo),
         ("redo", t.t("Redo (Ctrl+Y)"), Action::Redo),
     ]

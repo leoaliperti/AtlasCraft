@@ -302,3 +302,23 @@
 	The project settings are not valid	Le impostazioni del progetto non sono valide
 	The road network is not valid	La rete stradale non è valida
 	The project has an invalid entry	Il progetto contiene una voce non valida
+	Export map	Esporta mappa
+	Choose a format, then an empty destination folder.	Scegli un formato, poi una cartella di destinazione vuota.
+	Choose an empty destination folder	Scegli una cartella di destinazione vuota
+	An export is still running	Un’esportazione è ancora in corso
+	Exporting…	Esportazione in corso…
+	Cannot start the export	Impossibile avviare l’esportazione
+	Export finished	Esportazione completata
+	Export failed	Esportazione non riuscita
+	The export stopped unexpectedly	L’esportazione si è interrotta in modo imprevisto
+	Folder	Cartella
+	Files written	File scritti
+	Roads	Strade
+	The ground was simplified to one vertex every {n} samples.	Il terreno è stato semplificato a un vertice ogni {n} campioni.
+	The map is larger than the largest Landscape: heights were resampled to {n} m per quad.	La mappa è più grande del Landscape massimo: le quote sono state ricampionate a {n} m per quadrato.
+	Importing GLB files in Unity needs the glTFast package (com.unity.cloud.gltfast).	Per importare i file GLB in Unity serve il pacchetto glTFast (com.unity.cloud.gltfast).
+	The Unreal Landscape is created by hand from terrain/height.png (see README.txt); the Python script places the models and sets the Landscape's position and scale.	Il Landscape di Unreal si crea a mano da terrain/height.png (vedi README.txt); lo script Python posiziona i modelli e imposta posizione e scala del Landscape.
+	The map has no painted ground to export	La mappa non ha terreno disegnato da esportare
+	The folder is not empty, so nothing was written. Choose an empty folder.	La cartella non è vuota, quindi non è stato scritto nulla. Scegli una cartella vuota.
+	The map is too large for this export	La mappa è troppo grande per questa esportazione
+	Cannot export the map	Impossibile esportare la mappa

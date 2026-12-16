@@ -376,6 +376,7 @@ dependencies = [
  "atlascraft-chat",
  "atlascraft-cli",
  "atlascraft-core",
+ "atlascraft-export",
  "atlascraft-player",
  "atlascraft-render",
  "craft",

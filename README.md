@@ -22,7 +22,7 @@ The application and command line are built from source; this repository has no i
 - A library of low-poly assets (buildings, vegetation, street furniture, vehicles, rocks, foundations), with import of your own. The format is described in [docs/asset-format.md](docs/asset-format.md).
 - Player View: walk or fly on the map.
 - Undo and redo, `.atlas` project files, and recovery of unsaved work.
-- Export to Unity, Unreal Engine and glTF, from the command line or by an agent. The window has no export button yet.
+- Export to Unity, Unreal Engine and glTF, with the **Export map** button, from the command line or by an agent. The button asks for a format and an empty destination folder.
 - Agent access over MCP, and a Chat tab inside the window.
 - Interface in English and Italian.
 

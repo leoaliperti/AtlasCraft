@@ -7,6 +7,7 @@ mod brush;
 mod brush_panel;
 mod chat_panel;
 mod cli;
+mod export;
 mod files;
 mod i18n;
 mod nature;

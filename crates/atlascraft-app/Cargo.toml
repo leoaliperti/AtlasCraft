@@ -10,6 +10,7 @@ rust-version.workspace = true
 atlascraft-chat.workspace = true
 atlascraft-cli.workspace = true
 atlascraft-core.workspace = true
+atlascraft-export.workspace = true
 atlascraft-player.workspace = true
 atlascraft-render.workspace = true
 craft.workspace = true

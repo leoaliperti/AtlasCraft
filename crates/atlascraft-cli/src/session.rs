@@ -13,7 +13,7 @@ use atlascraft_core::{
     Asset, AssetError, CellSize, Changes, Command, CommandError, Document, Library, Mode, Placed,
     Settings, query,
 };
-use atlascraft_export::{ExportError, Format};
+use atlascraft_export::{ExportError, Format, Report};
 use craft_mcp_server::{image_result, text_result};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -188,6 +188,17 @@ pub fn call(
 /// can run it on a copy, away from the thread that draws.
 pub fn export_call(document: &Document, files: &Files, args: &Value) -> Value {
     tool_result(parse(args).and_then(|args| export_to_folder(files, document, &args)))
+}
+
+/// Exports `document` into `folder`, which must be empty or not exist yet, as the export button of
+/// the desktop app does.
+pub fn export_map(
+    document: &Document,
+    files: &Files,
+    format: Format,
+    folder: &Path,
+) -> Result<(PathBuf, Report), ExportError<FileError>> {
+    export::to_folder(files, document, format, folder, None, false)
 }
 
 fn export_to_folder(
