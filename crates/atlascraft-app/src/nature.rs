@@ -118,11 +118,58 @@ pub fn explain(translator: &Translator, error: &CommandError) -> String {
         CommandError::Road(RoadError::Invalid("segment length")) => {
             t("A stretch of road would be too short or too long")
         }
+        CommandError::Road(RoadError::Invalid("stroke adds no road")) => {
+            t("The line adds no new road")
+        }
         CommandError::Road(RoadError::Roundabout(reason)) => {
             format!("{}: {}", t("The roundabout does not fit"), t(reason))
         }
-        CommandError::Road(error) => format!("{}: {error}", t("The road cannot be built")),
-        _ => error.to_string(),
+        CommandError::Road(RoadError::Invalid(reason)) => {
+            format!("{}: {}", t("The road cannot be built"), t(reason))
+        }
+        CommandError::Road(RoadError::UnknownNode | RoadError::UnknownSegment) => {
+            t("That part of the road no longer exists")
+        }
+        CommandError::Road(RoadError::Format(detail)) => {
+            format!("{}: {detail}", t("Cannot read the road network"))
+        }
+        CommandError::NotFinite(name) => format!("{}: {name}", t("A value is not a number")),
+        CommandError::OutOfRange(name) => format!("{}: {name}", t("A value is out of range")),
+        CommandError::StrokeTooLarge => {
+            t("The stroke is too large: use a smaller radius or a shorter stroke")
+        }
+        CommandError::MapFull => t("The map cannot grow any further"),
+        CommandError::NothingToContinue => t("There is no stroke to continue"),
+        CommandError::GroupOpen => t("A group of changes is already open"),
+        CommandError::NoGroup => t("No group of changes is open"),
+        CommandError::NothingToUndo => t("Nothing to undo"),
+        CommandError::NothingToRedo => t("Nothing to redo"),
+        CommandError::UnknownAsset(id) => format!("{}: {id}", t("This asset is not available")),
+        CommandError::UnknownObject(_) => t("That object no longer exists"),
+        CommandError::MissingFoundation(id) => {
+            format!(
+                "{}: {id}",
+                t("The foundation this asset needs is not available")
+            )
+        }
+        CommandError::FoundationAlone(_) => {
+            t("A foundation cannot be placed alone: it comes with the asset that stands on it")
+        }
+        CommandError::TooManyObjects => t("The map cannot hold more objects"),
+        CommandError::RiverPoints => t("A river has too few or too many points"),
+        CommandError::TooManyRivers => t("The map cannot hold more or longer rivers"),
+        CommandError::UnknownRiver(_) => t("That river no longer exists"),
+        CommandError::TooManyLakes => t("The map cannot hold more lakes"),
+        CommandError::UnknownLake(_) => t("That lake no longer exists"),
+        CommandError::NoRoundabout(_) => t("There is no roundabout here"),
+        CommandError::PresetName => t("A brush name is 1 to 64 characters of a-z, 0-9 and _"),
+        CommandError::PresetAssets => t("A brush has too few or too many assets"),
+        CommandError::BuiltinPreset(name) => format!(
+            "{}: {name}",
+            t("A built-in brush cannot be replaced, choose another name")
+        ),
+        CommandError::TooManyPresets => t("The map cannot hold more brushes"),
+        CommandError::UnknownPreset(name) => format!("{}: {name}", t("There is no such brush")),
     }
 }
 
@@ -386,6 +433,70 @@ mod tests {
     use atlascraft_core::Library;
 
     use super::*;
+
+    #[test]
+    fn refusals_are_told_in_the_chosen_language() {
+        let (Ok(english), Ok(italian)) = (Translator::new(Some("en")), Translator::new(Some("it")))
+        else {
+            panic!("a language is missing");
+        };
+        let mut errors = vec![
+            CommandError::NotFinite("radius"),
+            CommandError::OutOfRange("radius"),
+            CommandError::PointCount,
+            CommandError::StrokeTooLarge,
+            CommandError::MapFull,
+            CommandError::NothingToContinue,
+            CommandError::GroupOpen,
+            CommandError::NoGroup,
+            CommandError::NothingToUndo,
+            CommandError::NothingToRedo,
+            CommandError::UnknownAsset("a".into()),
+            CommandError::UnknownObject(1),
+            CommandError::MissingFoundation("a".into()),
+            CommandError::FoundationAlone("a".into()),
+            CommandError::TooManyObjects,
+            CommandError::RiverPoints,
+            CommandError::RiverLength,
+            CommandError::TooManyRivers,
+            CommandError::UnknownRiver(1),
+            CommandError::RiverCut(9.0),
+            CommandError::RiverOffMap,
+            CommandError::TooManyLakes,
+            CommandError::UnknownLake(1),
+            CommandError::Lake(LakeProblem::NoGround),
+            CommandError::RoadPoints,
+            CommandError::NoRoundabout(1),
+            CommandError::PresetName,
+            CommandError::PresetAssets,
+            CommandError::BuiltinPreset("a".into()),
+            CommandError::TooManyPresets,
+            CommandError::UnknownPreset("a".into()),
+            CommandError::PaintTooLarge,
+            CommandError::TooManyInstances,
+            CommandError::Road(RoadError::UnknownNode),
+            CommandError::Road(RoadError::ArmsTooClose),
+            CommandError::Road(RoadError::Invalid("stroke adds no road")),
+        ];
+        errors.push(CommandError::Road(RoadError::Limit("ids")));
+        for error in &errors {
+            assert_ne!(
+                explain(&italian, error),
+                explain(&english, error),
+                "{error:?}"
+            );
+        }
+        // The reason inside a message is translated too, not only the words before it.
+        for reason in [
+            "the node has none",
+            "maximum slope",
+            "lane count",
+            "path width",
+        ] {
+            let error = CommandError::Road(RoadError::Roundabout(reason));
+            assert!(!explain(&italian, &error).contains(reason), "{reason}");
+        }
+    }
 
     fn click(drawing: &mut Drawing, kind: Kind, at: [f64; 2]) -> bool {
         drawing.press(at);

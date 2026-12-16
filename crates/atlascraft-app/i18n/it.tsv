@@ -254,3 +254,51 @@
 	Allowed	Consentito
 	Denied	Negato
 	No longer asked	Non più richiesto
+	The line adds no new road	La linea non aggiunge nessuna strada nuova
+	That part of the road no longer exists	Quel pezzo di strada non esiste più
+	Cannot read the road network	Impossibile leggere la rete stradale
+	A value is not a number	Un valore non è un numero
+	A value is out of range	Un valore è fuori dai limiti
+	The stroke is too large: use a smaller radius or a shorter stroke	La pennellata è troppo grande: usa un raggio più piccolo o un tratto più corto
+	The map cannot grow any further	La mappa non può crescere oltre
+	There is no stroke to continue	Non c’è una pennellata da continuare
+	A group of changes is already open	È già aperto un gruppo di modifiche
+	No group of changes is open	Nessun gruppo di modifiche è aperto
+	Nothing to undo	Niente da annullare
+	Nothing to redo	Niente da ripetere
+	This asset is not available	Questo asset non è disponibile
+	That object no longer exists	Quell’oggetto non esiste più
+	The foundation this asset needs is not available	La fondazione richiesta da questo asset non è disponibile
+	A foundation cannot be placed alone: it comes with the asset that stands on it	Una fondazione non si può posare da sola: arriva con l’asset che ci sta sopra
+	The map cannot hold more objects	La mappa non può contenere altri oggetti
+	A river has too few or too many points	Il fiume ha troppo pochi o troppi punti
+	The map cannot hold more or longer rivers	La mappa non può contenere fiumi più numerosi o più lunghi
+	That river no longer exists	Quel fiume non esiste più
+	The map cannot hold more lakes	La mappa non può contenere altri laghi
+	That lake no longer exists	Quel lago non esiste più
+	There is no roundabout here	Qui non c’è una rotonda
+	A brush name is 1 to 64 characters of a-z, 0-9 and _	Il nome di un pennello va da 1 a 64 caratteri tra a-z, 0-9 e _
+	A brush has too few or too many assets	Il pennello ha troppo pochi o troppi asset
+	A built-in brush cannot be replaced, choose another name	Un pennello predefinito non si può sostituire, scegli un altro nome
+	The map cannot hold more brushes	La mappa non può contenere altri pennelli
+	There is no such brush	Il pennello non esiste
+	the node has none	il nodo non ne ha
+	maximum slope	pendenza massima
+	sidewalk width	larghezza del marciapiede
+	path width	larghezza del sentiero
+	lane count	numero di corsie
+	elevation	elevazione
+	level	livello
+	coordinate	coordinata
+	roundabout radius	raggio della rotonda
+	splitter island size	dimensione dell’isola spartitraffico
+	snap distance	distanza di aggancio
+	id counter	contatore degli identificativi
+	Cannot access the file	Impossibile accedere al file
+	The file is larger than a project can be	Il file è troppo grande per essere un progetto
+	The file is damaged	Il file è danneggiato
+	This is not an AtlasCraft project	Non è un progetto AtlasCraft
+	This program cannot read the project’s format version	Questo programma non sa leggere la versione di formato del progetto
+	The project settings are not valid	Le impostazioni del progetto non sono valide
+	The road network is not valid	La rete stradale non è valida
+	The project has an invalid entry	Il progetto contiene una voce non valida

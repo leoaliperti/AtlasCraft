@@ -1011,7 +1011,8 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
                 if let Some(command) = command {
                     if let Err(error) = session.edit(&command) {
                         let what = translator.t("Could not save the brush");
-                        files.message = Some(format!("{what}: {error}"));
+                        let why = nature::explain(translator, &error);
+                        files.message = Some(format!("{what}: {why}"));
                     } else {
                         files.message = None;
                     }
@@ -1062,7 +1063,8 @@ fn agent_bar(ui: &mut Ui, shell: &mut Shell) {
         Some(false) => {
             if let Err(error) = shell.session.revert_agent_changes() {
                 let refused = shell.translator.t("Could not revert");
-                shell.files.message = Some(format!("{refused}: {error}"));
+                let why = nature::explain(&shell.translator, &error);
+                shell.files.message = Some(format!("{refused}: {why}"));
             }
         }
         None => return,

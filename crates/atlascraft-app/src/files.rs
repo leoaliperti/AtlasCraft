@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use atlascraft_core::Document;
+use atlascraft_core::{Document, ProjectError};
 use craft::dialogs::{Answer, Dialogs, FileDialog};
 use craft::platform::autosave::{
     Autosave, AutosaveDoc, RecoveryEntry, RecoveryMeta, RecoveryStore,
@@ -211,7 +211,9 @@ impl Files {
                 }
             }
             // What was to follow does not happen: it would lose the changes.
-            Err(error) => self.message = Some(format!("{}: {error}", t.t("Could not save"))),
+            Err(error) => {
+                self.message = Some(format!("{}: {}", t.t("Could not save"), explain(t, &error)))
+            }
         }
     }
 
@@ -222,7 +224,9 @@ impl Files {
                 session.replace(document, Some(path));
                 self.message = None;
             }
-            Err(error) => self.message = Some(format!("{}: {error}", t.t("Could not open"))),
+            Err(error) => {
+                self.message = Some(format!("{}: {}", t.t("Could not open"), explain(t, &error)))
+            }
         }
     }
 
@@ -335,7 +339,8 @@ impl Files {
                     recovery.leftovers.clear();
                 }
                 Err(error) => {
-                    self.message = Some(format!("{}: {error}", t.t("Could not open")));
+                    self.message =
+                        Some(format!("{}: {}", t.t("Could not open"), explain(t, &error)));
                     recovery.leftovers.pop_front();
                 }
             },
@@ -437,6 +442,31 @@ impl Recovery {
         let error = result.as_ref().err().cloned();
         self.timer.finished(writing.id, writing.revision, result);
         error
+    }
+}
+
+/// Why a project could not be saved or opened, in the words of the interface. Details that come
+/// from the system or from a parser stay as they are.
+fn explain(translator: &Translator, error: &ProjectError) -> String {
+    let t = |key| translator.t(key).to_owned();
+    match error {
+        ProjectError::Io(detail) => format!("{}: {detail}", t("Cannot access the file")),
+        ProjectError::TooLarge => t("The file is larger than a project can be"),
+        ProjectError::Archive(detail) => format!("{}: {detail}", t("The file is damaged")),
+        ProjectError::NotProject => t("This is not an AtlasCraft project"),
+        ProjectError::Version(version) => format!(
+            "{}: {version}",
+            t("This program cannot read the project’s format version")
+        ),
+        ProjectError::Settings(detail) => {
+            format!("{}: {detail}", t("The project settings are not valid"))
+        }
+        ProjectError::Roads(detail) => {
+            format!("{}: {detail}", t("The road network is not valid"))
+        }
+        ProjectError::Entry(name) => {
+            format!("{}: {name}", t("The project has an invalid entry"))
+        }
     }
 }
 
