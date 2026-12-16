@@ -435,11 +435,16 @@ impl Shell {
                 self.settings.way.roundabout ^= true;
                 self.view.cancel_gesture();
             }
-            if pressed(Modifiers::NONE, Key::OpenBracket) {
-                self.resize(false);
-            }
-            if pressed(Modifiers::NONE, Key::CloseBracket) {
-                self.resize(true);
+            // Comma and period are there for layouts where the brackets need AltGr.
+            for (key, larger) in [
+                (Key::OpenBracket, false),
+                (Key::Comma, false),
+                (Key::CloseBracket, true),
+                (Key::Period, true),
+            ] {
+                if pressed(Modifiers::NONE, key) {
+                    self.resize(larger);
+                }
             }
         }
         for action in actions {

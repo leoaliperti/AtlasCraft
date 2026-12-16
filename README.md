@@ -84,7 +84,7 @@ In the tables, Ctrl means Cmd on macOS, except for flying down in Player View.
 | Road, path | `9`, `0` |
 | Programmable brush | `B` |
 
-`[` and `]` make the tool in hand smaller or larger: brush size, river width, lake water level, lanes of a road, width of a path, or radius of a forest or brush stroke.
+`[` and `]`, or `,` and `.`, make the tool in hand smaller or larger: brush size, river width, lake water level, lanes of a road, width of a path, or radius of a forest or brush stroke.
 
 ### Drawing water, roads and vegetation
 
@@ -107,7 +107,7 @@ In the tables, Ctrl means Cmd on macOS, except for flying down in Player View.
 | Sharp corner or smooth curve at the selected point | `C` |
 | Start a new road on an existing one | Ctrl+click |
 | Switch the Road tool to roundabouts and back | `O` |
-| Size a new roundabout | Mouse wheel over the junction, or `[` and `]` |
+| Size a new roundabout | Mouse wheel over the junction, or `[` `]` / `,` `.` |
 | Place a roundabout, or select one | Click the junction |
 | Remove the selected roundabout | Delete |
 
