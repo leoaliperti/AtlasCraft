@@ -80,6 +80,7 @@ mod tests {
             include_str!("view.rs"),
             include_str!("files.rs"),
             include_str!("asset_panel.rs"),
+            include_str!("chat_panel.rs"),
             include_str!("brush_panel.rs"),
             include_str!("nature.rs"),
             include_str!("way.rs"),
@@ -155,7 +156,8 @@ mod tests {
                 "Turn with the wheel; release to place, Esc to cancel",
                 "Release to place, R or Shift+R to turn, Esc to cancel",
                 "Drag to move, R or Shift+R to turn, Del to delete",
-            ]);
+            ])
+            .chain(["Sign in inside the terminal, then press Check again."]);
         let missing: Vec<&str> = used
             .chain(listed)
             .filter(|key| italian.catalogs().get(italian.lang(), "", key).is_none())

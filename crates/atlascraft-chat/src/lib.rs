@@ -37,10 +37,11 @@ impl Provider {
         }
     }
 
-    /// Asks the CLI whether it is signed in. This blocks while the CLI starts.
-    pub fn logged_in(self, program: &Path) -> Result<bool, ChatError> {
+    /// Asks the CLI whether it is signed in. This blocks while the CLI starts. The CLI runs in
+    /// `folder`, as for [`Options::folder`].
+    pub fn logged_in(self, program: &Path, folder: &Path) -> Result<bool, ChatError> {
         match self {
-            Self::Claude => claude::logged_in(program),
+            Self::Claude => claude::logged_in(program, folder),
         }
     }
 

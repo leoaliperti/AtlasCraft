@@ -373,6 +373,7 @@ dependencies = [
 name = "atlascraft-app"
 version = "0.1.0"
 dependencies = [
+ "atlascraft-chat",
  "atlascraft-cli",
  "atlascraft-core",
  "atlascraft-player",

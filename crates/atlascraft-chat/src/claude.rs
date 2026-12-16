@@ -30,9 +30,10 @@ pub(crate) fn login_command(program: &Path) -> CommandLine {
 
 /// `claude auth status` exits with 0 when signed in and 1 when not. Its output names the
 /// account, so it is discarded unread.
-pub(crate) fn logged_in(program: &Path) -> Result<bool, ChatError> {
+pub(crate) fn logged_in(program: &Path, folder: &Path) -> Result<bool, ChatError> {
     let status = Command::new(program)
         .args(["auth", "status"])
+        .current_dir(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

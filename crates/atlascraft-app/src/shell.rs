@@ -17,7 +17,6 @@ use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{AppShell, Slot, SlotSize};
-use craft::ui::text::TextField;
 use craft::ui::value_drag::SliderScale;
 use eframe::egui::{self, Key, Modifiers, Ui};
 use eframe::egui_wgpu::RenderState;
@@ -26,6 +25,7 @@ use crate::agents::{self, Agents};
 use crate::asset_panel::AssetPanel;
 use crate::brush::{Brush, SIZE_RANGE};
 use crate::brush_panel::BrushPanel;
+use crate::chat_panel::{Access, Ask, ChatPanel};
 use crate::files::{Files, Next};
 use crate::i18n::Translator;
 use crate::nature::{self, Kind, Settings, preset_label};
@@ -129,6 +129,7 @@ pub struct Shell {
     adapt_terrain: bool,
     assets: AssetPanel,
     agents: Agents,
+    chat: ChatPanel,
     title: String,
     /// Player View was asked for with Tab.
     toggle_view: bool,
@@ -142,6 +143,7 @@ impl Shell {
         demo: bool,
         recovery_dir: Option<PathBuf>,
         agents_dir: Option<PathBuf>,
+        chat_dir: Option<PathBuf>,
     ) -> Self {
         let document = if demo {
             demo::document(DEMO_CELLS, 7)
@@ -174,6 +176,7 @@ impl Shell {
             adapt_terrain: true,
             assets: AssetPanel::default(),
             agents,
+            chat: ChatPanel::new(context, chat_dir),
             title: String::new(),
             toggle_view: false,
         }
@@ -266,6 +269,11 @@ impl Shell {
             self.files.message = None;
         }
         context.request_repaint();
+    }
+
+    /// Takes what the chat's agent has said since the last frame.
+    pub fn poll_chat(&mut self) {
+        self.chat.poll(&map_access(&self.agents), &self.translator);
     }
 
     /// Draws the window. Returns true when the user picked another language.
@@ -955,6 +963,7 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
         side_tab,
         assets,
         agents,
+        chat,
         view,
         brushes,
         settings,
@@ -975,7 +984,13 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
     .show(ui);
     ui.separator();
     match side_tab {
-        SideTab::Chat => chat(ui, translator),
+        SideTab::Chat => {
+            let access = map_access(agents);
+            if chat.show(ui, &access, translator) == Some(Ask::AllowAgents) {
+                agents.set_allowed(true);
+                ui.ctx().request_repaint();
+            }
+        }
         SideTab::Assets => {
             let Some(library) = &agents.library else {
                 return;
@@ -1006,23 +1021,15 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
     }
 }
 
-fn chat(ui: &mut Ui, translator: &Translator) {
-    Text::new(translator.t("The chat is not available yet.").to_owned()).show(ui);
-    Button::new(translator.t("Connect").to_owned())
-        .enabled(false)
-        .show(ui);
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        Button::new(translator.t("Send").to_owned())
-            .enabled(false)
-            .show(ui);
-        let mut draft = String::new();
-        TextField::new(translator.t("Message").to_owned(), Bind::bound(&mut draft))
-            .placeholder(translator.t("Message").to_owned())
-            .lines(3)
-            .sizing(Sizing::FillWidth)
-            .enabled(false)
-            .show(ui);
-    });
+/// Whether the chat's agent can reach the open map.
+fn map_access(agents: &Agents) -> Access {
+    if !agents.is_allowed() {
+        Access::Off
+    } else if let Some(error) = &agents.error {
+        Access::Unavailable(error.clone())
+    } else {
+        Access::Ready
+    }
 }
 
 /// Lets the user keep or take back what agents changed, in a bar above the map.

@@ -98,6 +98,10 @@ pub fn run(options: Options) -> Result<(), String> {
             .filter(|_| !wants_screenshot)
             .map(|dir| dir.join("Recovery"));
         let agents_dir = atlascraft_cli::link::agents_dir().filter(|_| !wants_screenshot);
+        // Nor must it run the user's agent CLI.
+        let chat_dir = craft::settings::paths::data_dir(APP_ID)
+            .filter(|_| !wants_screenshot)
+            .map(|dir| dir.join("chat"));
         let shell = Shell::new(
             render_state,
             translator,
@@ -105,6 +109,7 @@ pub fn run(options: Options) -> Result<(), String> {
             demo,
             recovery_dir,
             agents_dir,
+            chat_dir,
         );
         Ok(Box::new(App {
             shell,
@@ -135,6 +140,7 @@ impl eframe::App for App {
 
     fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
         self.shell.serve_agents(context);
+        self.shell.poll_chat();
         embed::logic(context, || {
             if self.shell.may_close() {
                 CloseDecision::Close

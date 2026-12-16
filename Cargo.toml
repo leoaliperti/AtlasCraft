@@ -16,6 +16,7 @@ craft-mesh = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82
 craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
+atlascraft-chat = { path = "crates/atlascraft-chat" }
 atlascraft-cli = { path = "crates/atlascraft-cli" }
 atlascraft-core = { path = "crates/atlascraft-core" }
 atlascraft-export = { path = "crates/atlascraft-export" }
