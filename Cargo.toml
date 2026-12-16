@@ -21,6 +21,7 @@ atlascraft-core = { path = "crates/atlascraft-core" }
 atlascraft-export = { path = "crates/atlascraft-export" }
 atlascraft-player = { path = "crates/atlascraft-player" }
 atlascraft-render = { path = "crates/atlascraft-render" }
+atlascraft-roads = { path = "crates/atlascraft-roads" }
 bytemuck = { version = "1", features = ["derive"] }
 craft = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862", features = ["ui", "ui-app", "dialogs", "platform", "settings"] }
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }

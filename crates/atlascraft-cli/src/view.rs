@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use atlascraft_core::asset::Category;
-use atlascraft_core::preview::{Picture, SEA_COLOR, surface_color, water_color};
+use atlascraft_core::preview::{Picture, SEA_COLOR, road_color, surface_color, water_color};
+use atlascraft_core::road_model::mesh::Meshes;
 use atlascraft_core::{Document, Placed, Scattered, Terrain, query, to_world};
 use craft_raster3d::{
     Camera, Limits, Material, Projection, RenderError, Scene, Vertex, linear_to_srgb,
@@ -18,6 +19,8 @@ const MAX_QUADS: f64 = 512.0;
 const SKY_COLOR: [u8; 3] = [168, 198, 230];
 /// Just under 0, so that ground at exactly sea level stays visible.
 const SEA_LEVEL: f32 = -0.02;
+/// Crown radius of a stand-in tree, as a share of its height.
+const CROWN_RADIUS: f64 = 0.22;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ViewError {
@@ -70,12 +73,21 @@ pub(crate) fn category_color(category: Category) -> [u8; 3] {
     }
 }
 
-/// Lowest and highest `[x, z]` of the painted ground and the objects, if there are any.
+/// Lowest and highest `[x, z]` of the painted ground, the objects and the roads, if there are
+/// any.
 pub(crate) fn extent(document: &Document) -> Option<([f64; 2], [f64; 2])> {
     let painted = query::summary(document.terrain()).map(|s| (s.min, s.max));
     document
         .objects()
         .flat_map(|o| o.footprint())
+        .chain(
+            document
+                .road_geometry()
+                .meshes
+                .0
+                .values()
+                .flat_map(|m| m.positions.iter().map(|p| [p[0], p[2]])),
+        )
         .fold(painted, |found, p| {
             let (min, max) = found.unwrap_or((p, p));
             Some((
@@ -139,6 +151,20 @@ impl Mesh {
         }
     }
 
+    /// A four-sided pyramid, the stand-in for a tree.
+    fn cone(&mut self, centre: [f64; 2], radius: f64, bottom: f32, top: f32, color: [u8; 3]) {
+        let [x, z] = centre.map(|c| c as f32);
+        let r = radius as f32;
+        let apex = Vec3::new(x, top, z);
+        let base = [(r, 0.0), (0.0, r), (-r, 0.0), (0.0, -r)]
+            .map(|(dx, dz)| Vec3::new(x + dx, bottom, z + dz));
+        for (i, (&a, &b)) in base.iter().zip(base.iter().cycle().skip(1)).enumerate() {
+            let factor: u16 = if i % 2 == 0 { 100 } else { 75 };
+            let shade = color.map(|c| (u16::from(c) * factor / 100).min(255) as u8);
+            self.triangle([a, b, apex], shade);
+        }
+    }
+
     /// The model of an object, or a box over its footprint, and its foundation.
     fn object(&mut self, placed: &Placed, model: bool) {
         let object = &placed.object;
@@ -185,7 +211,13 @@ impl Mesh {
             let info = asset.info();
             let top = instance.y + info.height * instance.scale;
             let color = category_color(info.category);
-            self.prism(&instance.footprint(), instance.y, top, color);
+            if info.category == Category::Vegetation {
+                // A tree's footprint is its trunk, which alone would look like a pole.
+                let radius = f64::from(info.height * instance.scale) * CROWN_RADIUS;
+                self.cone(instance.position, radius, instance.y, top, color);
+            } else {
+                self.prism(&instance.footprint(), instance.y, top, color);
+            }
             return;
         }
         for triangle in asset.triangles() {
@@ -198,6 +230,24 @@ impl Mesh {
                 .color
                 .map(|c| (f32::from(c) * light).clamp(0.0, 255.0) as u8);
             self.triangle(corners, color);
+        }
+    }
+
+    /// Road and bridge surfaces, shaded by where they face.
+    fn roads(&mut self, meshes: &Meshes) {
+        for (&material, mesh) in &meshes.0 {
+            let base = road_color(material);
+            for triangle in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] = triangle.map(|i| {
+                    let p = mesh.positions.get(i as usize).copied().unwrap_or_default();
+                    Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
+                });
+                let normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
+                let sun = Vec3::new(-1.0, 1.4, -1.0).normalize();
+                let light = 0.55 + 0.55 * normal.dot(sun).max(0.0);
+                let color = base.map(|c| (f32::from(c) * light).clamp(0.0, 255.0) as u8);
+                self.triangle([a, b, c], color);
+            }
         }
     }
 
@@ -304,6 +354,7 @@ pub fn render(document: &Document, args: &ViewArgs) -> Result<(Picture, Value), 
             step,
         );
     }
+    mesh.roads(&document.road_geometry().meshes);
     let mut budget = MAX_MODEL_TRIANGLES;
     let mut boxes = 0;
     for placed in document.placements() {

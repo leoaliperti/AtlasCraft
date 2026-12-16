@@ -28,6 +28,16 @@ Vegetation and props: brush_paint scatters assets along a stroke using a preset 
 forest_pine, forest_broadleaf, forest_palm, or your own from brush_preset_create); scatter_erase \
 removes them. Rivers and lakes are rules over the painted ground: deleting one restores it.
 
+Roads: road_draw adds a road or footpath through points; the network is a graph of nodes and \
+segments, and roads that meet or cross at the same level get a junction by themselves. To branch \
+off or connect, end a stroke on (within `snap` of) an existing node or road. road_list gives the \
+ids, road_edit changes single nodes and segments, roundabout turns a junction into a roundabout, \
+road_settings sets the slope limit, sidewalk width and driving side. Heights follow the ground; \
+for mountain roads set max_slope_percent (8 to 10) and the ground is cut and filled to respect \
+it, so switchbacks need enough length: draw them as a zigzag with legs at least 30 m apart. \
+Rivers, lakes and the sea are crossed on bridges. Check warnings after road edits: they say \
+what could not be done as asked.
+
 Workflow: map_new or map_open, then brush_stroke, object_place or batch, check with render_top, render_view, \
 map_summary and map_heights, then map_save. Changes are only kept on disk by map_save.
 
@@ -146,7 +156,7 @@ fn preset_properties() -> Value {
         "yaw": {"type": "number", "minimum": -360, "maximum": 360, "description": "Facing in degrees before variation. Default 0."},
         "yaw_variation": {"type": "number", "minimum": 0, "maximum": 360, "description": "Width of the random turn around yaw, in degrees. Default 360."},
         "scale": pair,
-        "align": {"type": "string", "enum": ["upright", "slope"], "description": "Stand vertical or tilt with the ground. Default upright. Assets that shape the ground stay upright."},
+        "align": {"type": "string", "enum": ["upright", "slope", "road"], "description": "Stand vertical, tilt with the ground, or stand vertical with the front turned to the nearest road within 40 m (yaw then adds to that, and yaw_variation is ignored while it is 360). Default upright. Assets that shape the ground stay upright."},
         "max_slope": {"type": "number", "minimum": 0, "maximum": 90, "description": "Steepest ground to put anything on, degrees. Default 90."},
         "avoid_water": {"type": "boolean", "description": "Leave out rivers, lakes and the sea. Default true."},
         "avoid_objects": {"type": "boolean", "description": "Leave out places under objects. Default true."},
@@ -173,6 +183,149 @@ fn only(names: &[&str]) -> Value {
     all
 }
 
+fn walk(side: &str) -> Value {
+    json!({"description": format!("Sidewalk on the {side}, seen going from the first point (or node a) onwards: \"off\", \"default\" (the width of road_settings) or a width in metres 0.5 to 10. It tapers between nodes. Default off.")})
+}
+
+/// The properties of the road commands, shared by the road tools and `batch`.
+fn road_properties() -> Value {
+    json!({
+        "points": line("Road: [x, z] world positions in metres, 2 m or more apart. Without smoothing the road passes through each, curving smoothly, so a few well placed points are enough."),
+        "forward": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Lanes (3.25 m each) from the first point towards the last (node a to node b). Default 1."},
+        "backward": {"type": "integer", "minimum": 0, "maximum": 3, "description": "Lanes the other way. Default 1. 0 in one direction makes a one-way road."},
+        "path_width": {"type": "number", "minimum": 0.9, "maximum": 3.25, "description": "Makes a footpath of this width instead of a road (no lanes or sidewalks; it digs but never fills)."},
+        "level": {"type": "integer", "minimum": -8, "maximum": 8, "description": "0 lies on the ground; each level is 5.5 m higher (a bridge or overpass, with deck and pillars). Only equal levels make junctions."},
+        "smoothing": {"type": "number", "minimum": 0, "maximum": 1, "description": "Treat the points as a shaky hand-drawn line and replace it with straights and wide arcs, more strongly towards 1. Leave out to use the points as they are."},
+        "min_radius": {"type": "number", "minimum": 0, "maximum": 1000, "description": "With smoothing: tightest curve in metres. Default 15."},
+        "snap": {"type": "number", "minimum": 0, "maximum": 20, "description": "Metres within which points join existing nodes and roads. Default 4."},
+        "sidewalk_left": walk("left"),
+        "sidewalk_right": walk("right"),
+        "node": {"type": "integer", "minimum": 0, "description": "Node id, from road_list or road_draw."},
+        "segment": {"type": "integer", "minimum": 0, "description": "Segment id, from road_list or road_draw."},
+        "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "insert_node: [x, z]; the segment is split at its closest point to it."},
+        "position": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "move_node: new [x, z] of the node."},
+        "elevation": {"description": "set_node: \"auto\" (follow the ground, the default) or a fixed height in metres."},
+        "corner": {"type": "string", "enum": ["smooth", "square"], "description": "set_node: smooth curves through the node; square makes a sharp corner (90 degrees on a node with two roads)."},
+        "radius": {"type": "number", "description": "Roundabout: metres from its centre to the middle of the ring. At least 6 + 3.25 x ring lanes (9.25 for one lane); the roads must be longer than about twice the radius."},
+        "opening": {"type": "number", "minimum": 0, "maximum": 15, "description": "Roundabout: width of the triangular splitter island where each road meets the ring. Default 4."},
+        "splitter_length": {"type": "number", "minimum": 3, "maximum": 60, "description": "Roundabout: distance from the ring at which each road splits into entry and exit. Default 12."},
+        "lanes": {"type": "integer", "minimum": 1, "maximum": 3, "description": "Roundabout: ring lanes. Default: as many as the widest entry."},
+        "default_sidewalk": {"type": "number", "minimum": 0.5, "maximum": 10, "description": "Width of \"default\" sidewalks in metres. Starts at 1.5."},
+        "max_slope_percent": {"type": "number", "minimum": 0, "maximum": 100, "description": "Steepest grade of every road, in percent (rise per 100 m); the ground is cut and filled to keep it. 0 turns the limit off (the start state)."},
+        "traffic": {"type": "string", "enum": ["right", "left"], "description": "Which side traffic drives on; sets the direction of roundabouts. Starts at right."},
+    })
+}
+
+/// The road command types a batch may hold.
+const ROAD_COMMANDS: [&str; 10] = [
+    "road_draw",
+    "road_insert_node",
+    "road_move_node",
+    "road_delete_node",
+    "road_delete_segment",
+    "road_set_segment",
+    "road_set_node",
+    "road_roundabout",
+    "road_roundabout_remove",
+    "road_settings",
+];
+
+/// The actions of `road_edit`; each is the command `road_<action>`.
+pub(crate) const ROAD_EDITS: [&str; 6] = [
+    "insert_node",
+    "move_node",
+    "delete_node",
+    "delete_segment",
+    "set_segment",
+    "set_node",
+];
+
+fn road_tools() -> Vec<Value> {
+    let only = |names: &[&str]| pick(road_properties(), names);
+    let mut edit = only(&[
+        "node",
+        "segment",
+        "point",
+        "position",
+        "forward",
+        "backward",
+        "path_width",
+        "level",
+        "elevation",
+        "corner",
+        "sidewalk_left",
+        "sidewalk_right",
+    ]);
+    edit["action"] = json!({"type": "string", "enum": ROAD_EDITS,
+        "description": "insert_node (segment, point): split a segment, to then bend it with move_node. move_node (node, position). delete_node (node): a node between two roads is dissolved, else its roads go too. delete_segment (segment). set_segment (segment, and any of forward, backward, path_width, level). set_node (node, and any of level, elevation, corner, sidewalk_left, sidewalk_right). What is not given stays."});
+    let mut round = only(&["node", "radius", "opening", "splitter_length", "lanes"]);
+    round["position"] = json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
+        "description": "Instead of node: the [x, z] of the junction; the nearest junction within 15 m is used."});
+    round["remove"] = json!({"type": "boolean", "description": "Take the roundabout off the junction again. Default false."});
+    vec![
+        tool(
+            "road_draw",
+            "Draw road",
+            "Add a road or footpath through points (one undo step). Junctions form where it meets or crosses roads of the same level, and its ends join what is within `snap`. Examples: a street {\"points\": [[0,0],[80,0]], \"sidewalk_left\": \"default\", \"sidewalk_right\": \"default\"}; a side road starting on it {\"points\": [[40,0],[40,60]]}; a footpath {\"points\": [[0,10],[30,40]], \"path_width\": 1.5}. Returns the new segment and node ids and the road warnings.",
+            object(
+                only(&[
+                    "points",
+                    "forward",
+                    "backward",
+                    "path_width",
+                    "level",
+                    "smoothing",
+                    "min_radius",
+                    "snap",
+                    "sidewalk_left",
+                    "sidewalk_right",
+                ]),
+                &["points"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "road_edit",
+            "Edit road",
+            "Change one node or segment of the road network (one undo step). Get the ids from road_list.",
+            object(edit, &["action"]),
+            Effect::Edits,
+        ),
+        tool(
+            "road_list",
+            "List roads",
+            "The road network: nodes (id, position, height, level, fixed elevation, corner, sidewalks, roundabout, segments meeting there), segments (id, end nodes a and b, lanes or path width, level, length, heights at the ends and steepest grade in percent), the settings and the warnings.",
+            object(
+                json!({
+                    "min_x": {"type": "number", "description": "West edge, metres. Give all four edges or none."},
+                    "min_z": {"type": "number", "description": "North edge, metres."},
+                    "max_x": {"type": "number", "description": "East edge, metres."},
+                    "max_z": {"type": "number", "description": "South edge, metres."},
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "roundabout",
+            "Roundabout",
+            "Replace the junction at a node with a roundabout, change it, or remove it (one undo step). Draw the roads crossing there first. Each two-way road splits into entry and exit around a splitter island; the ring is one-way, following the driving side. Refused, with the reason, if it does not fit.",
+            object(round, &[]),
+            Effect::Edits,
+        ),
+        tool(
+            "road_settings",
+            "Road settings",
+            "Read, or change (one undo step), the settings of the whole network: slope limit, default sidewalk width and driving side. Without arguments only reads.",
+            object(
+                only(&["default_sidewalk", "max_slope_percent", "traffic"]),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+    ]
+}
+
 fn batch_schema() -> Value {
     let mut properties = stroke_properties();
     if let (Some(all), Value::Object(more)) = (properties.as_object_mut(), object_properties()) {
@@ -184,10 +337,30 @@ fn batch_schema() -> Value {
             all.entry(name).or_insert(schema);
         }
     }
+    if let (Some(all), Value::Object(more)) = (properties.as_object_mut(), road_properties()) {
+        for (name, schema) in more {
+            match all.get_mut(&name) {
+                // Shared names take both meanings.
+                Some(shared) if name == "level" => {
+                    *shared = json!({"type": "number", "description": "lake_add: water height in metres. Road commands: road level, -8 to 8."});
+                }
+                Some(shared) if name == "radius" => {
+                    *shared = json!({"type": "number", "description": "Brush radius, or road_roundabout: radius of the ring, in metres."});
+                }
+                Some(_) => {}
+                None => {
+                    all.insert(name, schema);
+                }
+            }
+        }
+    }
     properties["type"] = json!({"type": "string",
         "enum": ["stroke", "object_place", "object_move", "object_rotate", "object_delete",
             "river_add", "river_delete", "lake_add", "lake_delete", "brush_paint", "scatter_erase"],
-        "description": "stroke needs mode, points, radius, hardness, shape, strength. object_place needs asset and position (yaw, adapt_terrain optional). object_move needs id and position (yaw optional), object_rotate id and yaw, object_delete id. river_add needs points, width, depth; lake_add point and level; river_delete and lake_delete id; brush_paint preset, points, radius (seed optional); scatter_erase points and radius (preset optional)."});
+        "description": "stroke needs mode, points, radius, hardness, shape, strength. object_place needs asset and position (yaw, adapt_terrain optional). object_move needs id and position (yaw optional), object_rotate id and yaw, object_delete id. river_add needs points, width, depth; lake_add point and level; river_delete and lake_delete id; brush_paint preset, points, radius (seed optional); scatter_erase points and radius (preset optional). road_draw, road_set_segment, road_set_node, road_insert_node, road_move_node, road_delete_node, road_delete_segment and road_settings take the fields of road_draw, road_edit and road_settings; road_roundabout node and radius, road_roundabout_remove node."});
+    if let Some(types) = properties["type"]["enum"].as_array_mut() {
+        types.extend(ROAD_COMMANDS.map(Value::from));
+    }
     properties["continues"] = json!({"type": "boolean", "description": "Stroke only: goes on from the previous command, a stroke with the same brush. Default false."});
     let items = object(properties, &["type"]);
     object(
@@ -219,7 +392,7 @@ pub fn definitions() -> Vec<Value> {
     );
     brush["shape"]["description"] = json!("Default circle.");
 
-    vec![
+    let mut all = vec![
         tool(
             "map_new",
             "New map",
@@ -305,7 +478,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "batch",
             "Batch of commands",
-            "Apply several terrain, object, water and painting commands as one undo step. If any is refused, none is applied.",
+            "Apply several terrain, object, water, painting and road commands as one undo step. If any is refused, none is applied.",
             batch_schema(),
             Effect::Edits,
         ),
@@ -500,7 +673,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "render_top",
             "Top-down picture",
-            "A PNG of the map from straight above, shaded by height and slope (sand at the shore, then green, brown, grey, white above 150 m; blue is water, dark blue is empty sea). Rivers, lakes, painted instances (dots) and objects are drawn. +X is right, +Z is down; grid lines are labelled with world coordinates. By default it frames everything painted.",
+            "A PNG of the map from straight above, shaded by height and slope (sand at the shore, then green, brown, grey, white above 150 m; blue is water, dark blue is empty sea). Roads, rivers, lakes, painted instances (dots) and objects are drawn. +X is right, +Z is down; grid lines are labelled with world coordinates. By default it frames everything painted.",
             object(
                 json!({
                     "min_x": number("West edge, metres. Give all four edges or none."),
@@ -529,7 +702,9 @@ pub fn definitions() -> Vec<Value> {
             ),
             Effect::ReadOnly,
         ),
-    ]
+    ];
+    all.extend(road_tools());
+    all
 }
 
 /// Reads a command as the engine defines it, which refuses unknown and missing fields.

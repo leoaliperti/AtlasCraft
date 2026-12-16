@@ -2,6 +2,7 @@
 @id	language.name	Italiano
 	not available yet	non ancora disponibile
 	Options	Opzioni
+	Tool settings	Impostazioni dello strumento
 	Language	Lingua
 	Side panel	Pannello laterale
 	Chat	Chat
@@ -93,3 +94,63 @@
 	Turn with the wheel; release to place, Esc to cancel	Ruota con la rotella; rilascia per posare, Esc per annullare
 	Release to place, R or Shift+R to turn, Esc to cancel	Rilascia per posare, R o Shift+R per ruotare, Esc per annullare
 	Drag to move, R or Shift+R to turn, Del to delete	Trascina per spostare, R o Shift+R per ruotare, Canc per eliminare
+	Brush	Pennello
+	Mixed forest	Bosco misto
+	Pine forest	Pineta
+	Broadleaf forest	Bosco di latifoglie
+	Palm grove	Palmeto
+	The river would cut too deep: draw it downhill, from the source to the mouth	Il fiume scaverebbe troppo: traccialo in discesa, dalla sorgente alla foce
+	There is no ground along the river	Non c’è terreno lungo il fiume
+	The river is too short or too long	Il fiume è troppo corto o troppo lungo
+	There is no ground here	Qui non c’è terreno
+	The ground here is not below the water level	Il terreno qui non è sotto il livello dell’acqua
+	The water would leak into the sea: lower the level or close the basin	L’acqua finirebbe in mare: abbassa il livello o chiudi il bacino
+	The lake would be too large	Il lago sarebbe troppo grande
+	Too much at once: use a smaller radius, a shorter stroke or a lower density	Troppo in una volta: riduci il raggio, la pennellata o la densità
+	The map cannot hold more painted instances	La mappa non può contenere altri elementi seminati
+	Width	Larghezza
+	Depth	Profondità
+	Level	Livello
+	Preset	Modello
+	Density (per 100 m²)	Densità (per 100 m²)
+	Radius	Raggio
+	Edit brush	Modifica pennello
+	Terrain	Terreno
+	Water	Acqua
+	Objects	Oggetti
+	Could not save the brush	Impossibile salvare il pennello
+	Saved brushes	Pennelli salvati
+	New brush	Nuovo pennello
+	Name	Nome
+	Save brush	Salva pennello
+	Delete brush	Elimina pennello
+	Add at least one asset.	Aggiungi almeno un asset.
+	weight	peso
+	Remove	Togli
+	Add asset	Aggiungi asset
+	Minimum spacing	Distanza minima
+	Facing	Orientamento
+	Random rotation	Rotazione casuale
+	Smallest scale	Scala minima
+	Largest scale	Scala massima
+	Alignment	Allineamento
+	Upright	Verticale
+	Follow slope	Segue la pendenza
+	Exclusions	Esclusioni
+	Steepest slope	Pendenza massima
+	Not on water	Non sull’acqua
+	Not on objects	Non sugli oggetti
+	Click points or drag a line downstream; Enter or double-click makes the river, Backspace takes a point back, Esc cancels	Clicca i punti o trascina una linea verso valle; Invio o doppio clic crea il fiume, Backspace toglie un punto, Esc annulla
+	Click to fill the basin; [ and ] change the water level	Clicca per riempire il bacino; [ e ] cambiano il livello dell’acqua
+	Drag to paint; release to confirm, Esc to cancel	Trascina per seminare; rilascia per confermare, Esc per annullare
+	Lake area	Superficie del lago
+	Items added	Elementi aggiunti
+	Items to add	Elementi da aggiungere
+	off the ground	fuori dal terreno
+	in water	in acqua
+	too steep	troppo ripidi
+	on objects	su oggetti
+	too close	troppo vicini
+	The eraser removes	La gomma rimuove
+	rivers	fiumi
+	lakes	laghi

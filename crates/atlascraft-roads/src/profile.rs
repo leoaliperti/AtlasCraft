@@ -85,6 +85,8 @@ struct Vertex {
     /// Level offset in metres.
     offset: f64,
     fixed: Option<f64>,
+    /// Lowest height that clears the water here.
+    clear: Option<f64>,
     /// Only footpaths pass here, at ground level.
     cut_only: bool,
 }
@@ -273,6 +275,11 @@ struct Sampled {
 
 fn sample(network: &Network, terrain: &dyn Terrain) -> Result<Sampled, RoadError> {
     let ground = |p: Point| terrain.height(p.x, p.z).filter(|h| h.is_finite());
+    let clear = |p: Point| {
+        let ground = ground(p)?;
+        let water = terrain.water(p.x, p.z).filter(|w| *w > ground)?;
+        Some(water + crate::WATER_CLEARANCE)
+    };
     let mut out = Sampled {
         vertices: Vec::new(),
         edges: Vec::new(),
@@ -294,6 +301,7 @@ fn sample(network: &Network, terrain: &dyn Terrain) -> Result<Sampled, RoadError
                 Elevation::Auto => None,
                 Elevation::Fixed(h) => Some(h),
             },
+            clear: clear(node.position),
             cut_only: paths_only,
         });
         out.edges.push(Vec::new());
@@ -332,6 +340,7 @@ fn sample(network: &Network, terrain: &dyn Terrain) -> Result<Sampled, RoadError
                     ground: ground(line[i]),
                     offset,
                     fixed: None,
+                    clear: clear(line[i]),
                     cut_only: segment.kind.is_path() && offset == 0.0,
                 });
                 out.edges.push(Vec::new());
@@ -386,6 +395,18 @@ pub fn solve(
         }
     }
 
+    // Water is cleared after everything else, with ramps no steeper than the roads may be.
+    let seed: Vec<f64> = vertices
+        .iter()
+        .map(|v| v.clear.unwrap_or(f64::NEG_INFINITY))
+        .collect();
+    let above_water = envelope_up(&edges, &seed, options.max_slope.unwrap_or(RAMP_GRADE));
+    for ((h, v), low) in height.iter_mut().zip(&vertices).zip(&above_water) {
+        if v.fixed.is_none() {
+            *h = h.max(*low);
+        }
+    }
+
     let mut profile = Profile {
         nodes: node_vertex.iter().map(|(&n, &i)| (n, height[i])).collect(),
         ..Profile::default()
@@ -408,7 +429,7 @@ pub fn solve(
         if segment.kind.is_path() && segment.level == 0 {
             let fill = chain
                 .iter()
-                .filter(|&&(i, _)| vertices[i].offset == 0.0)
+                .filter(|&&(i, _)| vertices[i].offset == 0.0 && height[i] > above_water[i])
                 .filter_map(|&(i, _)| Some(height[i] - vertices[i].ground?))
                 .fold(0.0, f64::max);
             if fill > FILL_SLACK {

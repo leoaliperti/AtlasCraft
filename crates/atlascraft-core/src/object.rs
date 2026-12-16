@@ -360,7 +360,12 @@ pub(crate) fn site(base: &Terrain, object: &Object) -> Site {
 
 /// The effective version of one chunk: the base with every layer over it. Slopes are applied
 /// first and level ground after, so that a neighbour's slope does not tilt a footprint.
-pub(crate) fn compose(base: &Terrain, key: ChunkKey, layers: &[&Layer]) -> Option<Arc<Chunk>> {
+pub(crate) fn compose(
+    base: &Terrain,
+    key: ChunkKey,
+    layers: &[&Layer],
+    keep: Option<&[bool]>,
+) -> Option<Arc<Chunk>> {
     let painted = base.chunk(key)?;
     let cell = f64::from(base.cell_size());
     let mut heights: Option<Chunk> = None;
@@ -369,6 +374,9 @@ pub(crate) fn compose(base: &Terrain, key: ChunkKey, layers: &[&Layer]) -> Optio
         for layer in &over {
             for (x, z) in layer.rect.clipped(key).each() {
                 let index = locate(x, z).1;
+                if keep.is_some_and(|keep| keep.get(index) == Some(&true)) {
+                    continue;
+                }
                 let Some(height) = heights.as_ref().unwrap_or(painted).get(index) else {
                     continue;
                 };

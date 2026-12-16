@@ -71,6 +71,36 @@ mod tests {
     }
 
     #[test]
+    fn roads_and_bridges_are_exported_as_models() {
+        let mut map = island();
+        let road = serde_json::from_value(serde_json::json!(
+            {"type": "road_draw", "level": 1, "points": [[-30.0, 20.0], [30.0, 20.0]]}
+        ))
+        .unwrap();
+        map.execute(&road).unwrap();
+        for format in [Format::Unity, Format::Unreal] {
+            let files = files(&map, format, 129);
+            let manifest: Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+            let roads: Vec<_> = manifest["instances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|i| i["asset"].as_str())
+                .filter(|asset| asset.starts_with("road-network"))
+                .collect();
+            assert!(!roads.is_empty());
+            for asset in roads {
+                let model = &files[&format!("models/{asset}.glb")];
+                let text = String::from_utf8_lossy(model);
+                assert!(text.contains("asphalt"));
+            }
+        }
+        let whole = files(&map, Format::Glb, 129);
+        let text = String::from_utf8_lossy(&whole["map.glb"]);
+        assert!(text.contains("bridge-concrete") && text.contains("road-network"));
+    }
+
+    #[test]
     fn rivers_and_painted_instances_are_exported() {
         let mut map = island();
         map.execute(&Command::RiverAdd {

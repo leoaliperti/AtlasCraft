@@ -3,9 +3,12 @@
 
 use std::collections::BTreeMap;
 
+use atlascraft_core::preview::road_color;
+use atlascraft_core::road_model::mesh::{Material as Surface, Meshes};
 use atlascraft_core::water::Quad;
-use atlascraft_core::{Asset, Document};
+use atlascraft_core::{Asset, ChunkKey, Document};
 use craft_mesh::{AlphaMode, Corner, Limits, Material, Mesh, Part, Scene, gltf};
+use glam::DVec3;
 
 use crate::EncodeError;
 use crate::ground::{Ground, SEA_SURFACE};
@@ -101,6 +104,79 @@ impl Model {
     }
 }
 
+/// The name of a road surface in exported materials.
+fn surface_name(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Asphalt => "asphalt",
+        Surface::Footpath => "footpath",
+        Surface::Marking => "road-marking",
+        Surface::Sidewalk => "sidewalk",
+        Surface::Island => "traffic-island",
+        Surface::Concrete => "bridge-concrete",
+    }
+}
+
+impl Model {
+    /// The roads and bridges of one chunk, with vertices relative to `origin` and one material
+    /// per surface.
+    fn roads(name: &str, meshes: &Meshes, origin: [f64; 3]) -> Result<Self, EncodeError> {
+        let mut low = [f64::MAX; 3];
+        let mut high = [f64::MIN; 3];
+        let mut mesh = Mesh {
+            name: name.to_owned(),
+            ..Mesh::default()
+        };
+        let mut materials = Vec::new();
+        for (&surface, part) in &meshes.0 {
+            let mut corners = Vec::with_capacity(part.indices.len());
+            for triangle in part.indices.as_chunks::<3>().0 {
+                let [a, b, c] = triangle.map(|i| {
+                    part.positions
+                        .get(i as usize)
+                        .map_or(DVec3::ZERO, |p| DVec3::from(*p) - DVec3::from(origin))
+                });
+                let normal = (b - a).cross(c - a).normalize_or(DVec3::Y);
+                for p in [a, b, c] {
+                    for axis in 0..3 {
+                        low[axis] = low[axis].min(p[axis]);
+                        high[axis] = high[axis].max(p[axis]);
+                    }
+                    corners.push(without_uv(Corner::all(mesh.positions.len() as u32)));
+                    mesh.positions.push(p.to_array());
+                    mesh.normals.push(normal.to_array());
+                }
+            }
+            let [r, g, b] = road_color(surface).map(|c| {
+                // glTF colours are linear.
+                (f32::from(c) / 255.0).powf(2.2)
+            });
+            mesh.parts.push(Part {
+                material: Some(materials.len()),
+                corners,
+                ..Part::default()
+            });
+            materials.push(Material {
+                name: surface_name(surface).to_owned(),
+                base_color: [r, g, b, 1.0],
+                roughness: 0.9,
+                metallic: 0.0,
+                ..Material::default()
+            });
+        }
+        let scene = Scene::from_meshes(vec![mesh], materials);
+        Ok(Self {
+            glb: gltf::write_glb(&scene, &limits())?,
+            low,
+            high,
+        })
+    }
+}
+
+/// The model id of the roads of a chunk.
+fn road_id((x, z): ChunkKey) -> String {
+    format!("road-network_{x}_{z}")
+}
+
 pub(crate) fn without_uv(corner: Corner) -> Corner {
     Corner {
         uv: craft_mesh::NONE,
@@ -170,6 +246,20 @@ pub(crate) fn contents(
             yaw: painted.yaw,
             scale: [f64::from(painted.scale); 3],
             up: (painted.up.y < 0.9999).then(|| painted.up.to_array().map(f64::from)),
+        });
+    }
+    let chunk = 128.0 * f64::from(document.terrain().cell_size());
+    for (key, meshes) in document.road_chunks() {
+        let id = road_id(key);
+        let origin = [f64::from(key.0) * chunk, 0.0, f64::from(key.1) * chunk];
+        models.insert(id.clone(), Model::roads(&id, meshes, origin)?);
+        instances.push(Instance {
+            name: id.clone(),
+            asset: id,
+            position: origin,
+            yaw: 0.0,
+            scale: [1.0; 3],
+            up: None,
         });
     }
     let inland = document.water_quads();

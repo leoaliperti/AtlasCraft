@@ -11,6 +11,7 @@ use crate::asset::{Asset, Category, CollisionRule, TerrainRule};
 use crate::command::CommandError;
 use crate::history::Step;
 use crate::object::{Object, Solid};
+use crate::roads::RoadLines;
 use crate::scatter::{
     self, Align, Footprints, Kind, MAX_PAINTED, MAX_SCATTERED, PaintReport, Preset, Scattered,
     Stored, builtin_presets, cell_of, under_water,
@@ -59,33 +60,63 @@ impl Document {
     /// object against their preset.
     pub fn instances(&self) -> impl Iterator<Item = Scattered<'_>> {
         let footprints = Footprints::of(self.objects());
-        self.stored_instances().filter_map(move |(stored, kind)| {
-            let position = stored.position();
-            let ground = self
-                .effective
-                .height_at(position[0] as f32, position[1] as f32)?;
-            if (kind.avoid_water && under_water(ground, &self.water, position))
-                || (kind.avoid_objects && footprints.near(position, 0.0))
-            {
-                return None;
-            }
-            let info = kind.asset.info();
-            let scale = f32::from(stored.scale) / 1000.0;
-            let sunk = match info.terrain {
-                TerrainRule::Embed => info.embed_depth * scale,
-                _ => 0.0,
-            };
-            Some(Scattered {
-                kind,
-                position,
-                y: ground - sunk,
-                yaw: f64::from(stored.yaw) * 360.0 / 65536.0,
-                scale,
-                up: match kind.align {
-                    Align::Upright => Vec3::Y,
-                    Align::Slope => self.normal_at(position),
-                },
+        self.stored_instances()
+            .filter_map(move |(stored, kind)| self.shown(stored, kind, &footprints))
+    }
+
+    /// The squares of [`scatter::SQUARE_SIZE`] metres that hold instances, shown or not.
+    pub fn instance_squares(&self) -> impl Iterator<Item = (i32, i32)> {
+        self.scatter.keys().copied()
+    }
+
+    /// [`Document::instances`] of some squares only, each with its square.
+    pub fn instances_in(
+        &self,
+        squares: &BTreeSet<(i32, i32)>,
+    ) -> impl Iterator<Item = ((i32, i32), Scattered<'_>)> {
+        let footprints = Footprints::of(self.objects());
+        squares
+            .iter()
+            .filter_map(|square| Some((*square, self.scatter.get(square)?)))
+            .flat_map(|(square, list)| list.iter().map(move |stored| (square, stored)))
+            .filter_map(move |(square, stored)| {
+                let kind = self.kinds.get(usize::from(stored.kind))?;
+                Some((square, self.shown(stored, kind, &footprints)?))
             })
+    }
+
+    fn shown<'a>(
+        &'a self,
+        stored: &Stored,
+        kind: &'a Kind,
+        footprints: &Footprints,
+    ) -> Option<Scattered<'a>> {
+        let position = stored.position();
+        let ground = self
+            .effective
+            .height_at(position[0] as f32, position[1] as f32)?;
+        if (kind.avoid_water && under_water(ground, &self.water, position))
+            || (kind.avoid_objects && footprints.near(position, 0.0))
+            || self.on_road(position, 0.0)
+        {
+            return None;
+        }
+        let info = kind.asset.info();
+        let scale = f32::from(stored.scale) / 1000.0;
+        let sunk = match info.terrain {
+            TerrainRule::Embed => info.embed_depth * scale,
+            _ => 0.0,
+        };
+        Some(Scattered {
+            kind,
+            position,
+            y: ground - sunk,
+            yaw: f64::from(stored.yaw) * 360.0 / 65536.0,
+            scale,
+            up: match kind.align {
+                Align::Upright | Align::Road => Vec3::Y,
+                Align::Slope => self.normal_at(position),
+            },
         })
     }
 
@@ -156,6 +187,7 @@ impl Document {
         let total: f64 = choices.iter().map(|c| c.0).sum();
 
         let mut report = PaintReport::default();
+        let roads = (preset.align == Align::Road).then(|| RoadLines::new(&self.roads.geometry));
         let mut footprints = Footprints::of(self.objects());
         // Positions to keep the spacing from: stored instances, painted objects and new ones.
         let gap = preset.min_spacing;
@@ -211,7 +243,14 @@ impl Document {
         let mut kinds: Vec<Arc<Kind>> = Vec::new();
         let mut objects: Vec<Object> = Vec::new();
         for (position, mut random, (_, asset, foundation)) in picked {
-            let yaw = (preset.yaw + (random.next() - 0.5) * preset.yaw_variation).rem_euclid(360.0);
+            let turn = random.next() - 0.5;
+            let toward = roads.as_ref().and_then(|roads| roads.facing(position));
+            // Facing a road, a full random turn would undo the facing, so it is left out.
+            let variation = match toward {
+                Some(_) if preset.yaw_variation >= 360.0 => 0.0,
+                _ => preset.yaw_variation,
+            };
+            let yaw = (toward.unwrap_or(0.0) + preset.yaw + turn * variation).rem_euclid(360.0);
             let scale = preset.scale[0] + random.next() * (preset.scale[1] - preset.scale[0]);
             let info = asset.info();
             let object = is_object(asset);
@@ -257,6 +296,10 @@ impl Document {
                     report.in_water += 1;
                     continue;
                 }
+            }
+            if self.on_road(position, margin) {
+                report.on_roads += 1;
+                continue;
             }
             if preset.avoid_objects && footprints.near(position, margin) {
                 report.on_objects += 1;

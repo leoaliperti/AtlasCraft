@@ -3,7 +3,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use atlascraft_core::{Changes, ChunkKey, Command, CommandError, Document, ProjectError, Terrain};
+use atlascraft_core::{
+    Changes, ChunkKey, Command, CommandError, Document, Mode, PaintReport, ProjectError, Terrain,
+};
 
 use crate::brush::Brush;
 
@@ -15,6 +17,30 @@ pub struct Stale {
     /// Objects were added, altered, removed or stand at another height.
     pub objects: bool,
     pub chunks: BTreeSet<ChunkKey>,
+    /// Squares whose painted instances may show differently.
+    pub squares: BTreeSet<(i32, i32)>,
+}
+
+/// What the eraser removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Erase {
+    pub ground: bool,
+    /// Painted instances, and objects painted with a brush.
+    pub vegetation: bool,
+    /// Whole rivers and lakes.
+    pub water: bool,
+    pub objects: bool,
+}
+
+impl Default for Erase {
+    fn default() -> Self {
+        Self {
+            ground: true,
+            vegetation: true,
+            water: true,
+            objects: true,
+        }
+    }
 }
 
 /// A drag in progress: one undo step.
@@ -23,6 +49,10 @@ struct ActiveStroke {
     brush: Brush,
     /// The core has accepted a piece of it, which the next one continues.
     started: bool,
+    /// Set for the eraser.
+    erase: Option<Erase>,
+    /// Where the previous piece ended.
+    last: Option<[f64; 2]>,
 }
 
 pub struct Session {
@@ -58,6 +88,7 @@ impl Session {
                 everything: true,
                 objects: true,
                 chunks: BTreeSet::new(),
+                squares: BTreeSet::new(),
             },
             agent: false,
             undo_authors: Vec::new(),
@@ -193,6 +224,7 @@ impl Session {
         }
         self.stale.chunks.extend(changes.remesh.iter().copied());
         self.stale.objects |= !changes.objects.is_empty();
+        self.stale.squares.extend(changes.squares.iter().copied());
         Ok(changes)
     }
 
@@ -205,17 +237,56 @@ impl Session {
         result
     }
 
+    /// Runs several commands of the user as one undo step. All or none of them happen.
+    pub fn edit_all(&mut self, commands: &[Command]) -> Result<Option<PaintReport>, CommandError> {
+        self.end_stroke();
+        self.execute(&Command::BeginGroup)?;
+        let mut painted = None;
+        for command in commands {
+            match self.execute(command) {
+                Ok(changes) => painted = changes.painted.or(painted),
+                Err(error) => {
+                    self.execute(&Command::RollbackGroup)?;
+                    return Err(error);
+                }
+            }
+        }
+        self.execute(&Command::EndGroup)?;
+        Ok(painted)
+    }
+
     pub fn is_painting(&self) -> bool {
         self.stroke.is_some()
     }
 
     /// Presses the brush down at `point`.
     pub fn begin_stroke(&mut self, brush: Brush, point: [f64; 2]) -> Result<(), CommandError> {
+        self.begin(brush, None, point)
+    }
+
+    /// Presses the eraser down at `point`.
+    pub fn begin_erase(
+        &mut self,
+        brush: Brush,
+        erase: Erase,
+        point: [f64; 2],
+    ) -> Result<(), CommandError> {
+        self.begin(brush, Some(erase), point)
+    }
+
+    fn begin(
+        &mut self,
+        brush: Brush,
+        erase: Option<Erase>,
+        point: [f64; 2],
+    ) -> Result<(), CommandError> {
         self.end_stroke();
         self.execute(&Command::BeginGroup)?;
         self.stroke = Some(ActiveStroke {
             brush,
             started: false,
+            erase,
+            last: None,
         });
         self.continue_stroke(vec![point])
     }
@@ -228,10 +299,64 @@ impl Session {
         if points.is_empty() {
             return Ok(());
         }
+        if let Some(what) = stroke.erase {
+            let (brush, mut line) = (stroke.brush, points);
+            // Joined to the piece before, so that nothing is left between them.
+            line.splice(0..0, stroke.last);
+            if let Some(stroke) = &mut self.stroke {
+                stroke.last = line.last().copied();
+            }
+            return self.erase(brush, what, line);
+        }
         let command = Command::Stroke(stroke.brush.stroke(points, stroke.started));
         self.execute(&command)?;
         if let Some(stroke) = &mut self.stroke {
             stroke.started = true;
+        }
+        Ok(())
+    }
+
+    fn erase(
+        &mut self,
+        brush: Brush,
+        what: Erase,
+        points: Vec<[f64; 2]>,
+    ) -> Result<(), CommandError> {
+        let radius = brush.radius();
+        // Water first: erasing the ground under a lake already empties it.
+        if what.water {
+            let (rivers, lakes) = self.document.water_near(&points, radius);
+            for id in rivers {
+                self.execute(&Command::RiverDelete { id })?;
+            }
+            for id in lakes {
+                self.execute(&Command::LakeDelete { id })?;
+            }
+        }
+        if what.objects {
+            let under: Vec<u64> = self
+                .document
+                .objects()
+                .filter(|o| distance_to(&points, o.position) <= radius)
+                .map(|o| o.id)
+                .collect();
+            for id in under {
+                self.execute(&Command::ObjectDelete { id })?;
+            }
+        }
+        if what.vegetation {
+            self.execute(&Command::ScatterErase {
+                points: points.clone(),
+                radius,
+                preset: None,
+            })?;
+        }
+        if what.ground {
+            let brush = Brush {
+                mode: Mode::Erase,
+                ..brush
+            };
+            self.execute(&Command::Stroke(brush.stroke(points, false)))?;
         }
         Ok(())
     }
@@ -254,6 +379,30 @@ impl Session {
         self.end_stroke();
         self.execute(&Command::Redo).map(drop)
     }
+}
+
+/// Distance from `p` to the line through `points`.
+fn distance_to(points: &[[f64; 2]], p: [f64; 2]) -> f64 {
+    let to_segment = |a: [f64; 2], b: [f64; 2]| {
+        let along = [b[0] - a[0], b[1] - a[1]];
+        let to = [p[0] - a[0], p[1] - a[1]];
+        let length = along[0] * along[0] + along[1] * along[1];
+        let t = if length > 0.0 {
+            ((to[0] * along[0] + to[1] * along[1]) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (to[0] - along[0] * t).hypot(to[1] - along[1] * t)
+    };
+    let alone = points.first().map(|&a| to_segment(a, a));
+    points
+        .windows(2)
+        .filter_map(|w| match w {
+            &[a, b] => Some(to_segment(a, b)),
+            _ => None,
+        })
+        .chain(alone)
+        .fold(f64::INFINITY, f64::min)
 }
 
 #[cfg(test)]
@@ -310,6 +459,45 @@ mod tests {
         agent_edit(&mut session);
         drag(&mut session);
         assert_eq!(session.agent_changes(), 0);
+    }
+
+    #[test]
+    fn one_eraser_drag_takes_water_and_vegetation_and_undoes_at_once() {
+        let mut session = Session::new(atlascraft_core::demo::document(64, 3));
+        session.use_library(&std::sync::Arc::new(atlascraft_core::Library::builtin(
+            None,
+        )));
+        let river = Command::RiverAdd {
+            points: vec![[8.0, 32.0], [56.0, 32.0]],
+            width: 6.0,
+            depth: 1.0,
+        };
+        let forest = Command::BrushPaint {
+            preset: "forest_mixed".to_owned(),
+            points: vec![[32.0, 16.0]],
+            radius: 10.0,
+            seed: 1,
+        };
+        assert!(session.edit(&river).is_ok());
+        assert!(session.edit(&forest).is_ok());
+        let planted = session.document().instance_count();
+        assert!(planted > 0);
+        let what = Erase {
+            ground: false,
+            ..Erase::default()
+        };
+        assert!(
+            session
+                .begin_erase(Brush::default(), what, [32.0, 40.0])
+                .is_ok()
+        );
+        assert!(session.continue_stroke(vec![[32.0, 8.0]]).is_ok());
+        session.end_stroke();
+        assert_eq!(session.document().rivers().count(), 0);
+        assert!(session.document().instance_count() < planted);
+        assert!(session.undo().is_ok());
+        assert_eq!(session.document().rivers().count(), 1);
+        assert_eq!(session.document().instance_count(), planted);
     }
 
     #[test]

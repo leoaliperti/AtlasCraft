@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::roads::{Corner, Height, RoadDraw, Side, Walk};
 use crate::scatter::{MAX_PAINTED, MAX_PRESET_ASSETS, MAX_PRESETS, MAX_SCATTERED, Preset};
 use crate::terrain::{MAX_CHUNKS, MAX_COORDINATE, MAX_HEIGHT};
 use crate::water::{LakeProblem, MAX_LAKES, MAX_RIVER_CUT, MAX_RIVER_POINTS};
@@ -87,6 +88,74 @@ pub enum Command {
         /// Only what this preset painted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preset: Option<String>,
+    },
+    /// Draw a road or footpath. It makes junctions where it meets roads of the same level.
+    RoadDraw(RoadDraw),
+    /// Split a segment with a new node at the point of it closest to `point`.
+    RoadInsertNode {
+        segment: u32,
+        point: [f64; 2],
+    },
+    RoadMoveNode {
+        node: u32,
+        position: [f64; 2],
+    },
+    /// A node joining two roads is dissolved; otherwise its roads are removed with it.
+    RoadDeleteNode {
+        node: u32,
+    },
+    RoadDeleteSegment {
+        segment: u32,
+    },
+    /// Changes what is given of one segment.
+    RoadSetSegment {
+        segment: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forward: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backward: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_width: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<i8>,
+    },
+    /// Changes what is given of one node.
+    RoadSetNode {
+        node: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<i8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elevation: Option<Height>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corner: Option<Corner>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sidewalk_left: Option<Walk>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sidewalk_right: Option<Walk>,
+    },
+    /// Put a roundabout on a junction, or change the one there.
+    RoadRoundabout {
+        node: u32,
+        radius: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opening: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        splitter_length: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lanes: Option<u8>,
+    },
+    RoadRoundaboutRemove {
+        node: u32,
+    },
+    /// Settings of the whole road network; what is not given stays.
+    RoadSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_sidewalk: Option<f64>,
+        /// Steepest road grade in percent; 0 turns the limit off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_slope_percent: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        traffic: Option<Side>,
     },
     /// Start collecting the following commands into one undo step (a drag, an agent batch).
     BeginGroup,
@@ -205,6 +274,12 @@ pub enum CommandError {
     UnknownLake(u64),
     #[error("cannot make the lake: {0}")]
     Lake(#[from] LakeProblem),
+    #[error(transparent)]
+    Road(#[from] atlascraft_roads::graph::RoadError),
+    #[error("a road needs at least two different points")]
+    RoadPoints,
+    #[error("there is no roundabout at node {0}")]
+    NoRoundabout(u32),
     #[error("a preset name is 1 to 64 characters of a-z, 0-9 and _")]
     PresetName,
     #[error("a preset needs 1 to {MAX_PRESET_ASSETS} assets")]

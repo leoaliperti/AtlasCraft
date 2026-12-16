@@ -1,0 +1,416 @@
+//! The river, lake, forest and programmable brush tools: what the pointer and keys draw, and
+//! the commands that drawing stands for. Nothing changes the map until it is confirmed; until
+//! then the same commands are tried on a copy of the map to show their result.
+
+use atlascraft_core::scatter::{DENSITY_RANGE, builtin_presets};
+use atlascraft_core::{Command, CommandError, Document, Preset, water::LakeProblem};
+
+use crate::i18n::Translator;
+
+/// Distance in metres under which a second click ends a river.
+const FINISH_DISTANCE: f64 = 1.5;
+/// Longest name a preset may have.
+const NAME_LENGTH: usize = 64;
+
+/// The tools that draw water or scatter instances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    River,
+    Lake,
+    Forest,
+    Brush,
+}
+
+/// The settings of these tools in the options bar.
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub river_width: f64,
+    pub river_depth: f64,
+    /// Height of the water of new lakes.
+    pub lake_level: f64,
+    /// Radius of the forest and programmable brushes in metres.
+    pub radius: f64,
+    pub forest: String,
+    /// Trees per 100 square metres.
+    pub density: f64,
+    /// The preset of the programmable brush.
+    pub preset: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let first = builtin_presets().into_iter().next();
+        let (forest, density) = first.map_or_else(Default::default, |p| (p.name, p.density));
+        Self {
+            river_width: 8.0,
+            river_depth: 2.0,
+            lake_level: 2.0,
+            radius: 15.0,
+            preset: forest.clone(),
+            forest,
+            density,
+        }
+    }
+}
+
+/// The name of a preset as the user sees it.
+pub fn preset_label(translator: &Translator, name: &str) -> String {
+    let built_in = match name {
+        "forest_mixed" => translator.t("Mixed forest"),
+        "forest_pine" => translator.t("Pine forest"),
+        "forest_broadleaf" => translator.t("Broadleaf forest"),
+        "forest_palm" => translator.t("Palm grove"),
+        _ => name,
+    };
+    built_in.to_owned()
+}
+
+/// The presets the programmable brush can paint with: the built-in ones, then the map's.
+pub fn presets(document: &Document) -> Vec<Preset> {
+    builtin_presets()
+        .into_iter()
+        .chain(document.presets().cloned())
+        .collect()
+}
+
+/// Why the map refused, in the words of the interface where it has them.
+pub fn explain(translator: &Translator, error: &CommandError) -> String {
+    let t = |key| translator.t(key).to_owned();
+    match error {
+        CommandError::RiverCut(depth) => format!(
+            "{} ({depth:.0} m)",
+            t("The river would cut too deep: draw it downhill, from the source to the mouth")
+        ),
+        CommandError::RiverOffMap => t("There is no ground along the river"),
+        CommandError::RiverLength => t("The river is too short or too long"),
+        CommandError::Lake(LakeProblem::NoGround) => t("There is no ground here"),
+        CommandError::Lake(LakeProblem::NotBelowLevel { ground, .. }) => format!(
+            "{} ({ground:.1} m)",
+            t("The ground here is not below the water level")
+        ),
+        CommandError::Lake(LakeProblem::Leaks { .. }) => {
+            t("The water would leak into the sea: lower the level or close the basin")
+        }
+        CommandError::Lake(LakeProblem::TooLarge) => t("The lake would be too large"),
+        CommandError::PaintTooLarge => {
+            t("Too much at once: use a smaller radius, a shorter stroke or a lower density")
+        }
+        CommandError::TooManyInstances => t("The map cannot hold more painted instances"),
+        _ => error.to_string(),
+    }
+}
+
+/// The preset of the forest tool at the chosen density, if that is not the preset's own. It is
+/// saved only for the time of one paint command, so that the map's presets stay as they are.
+fn thinned(document: &Document, name: &str, density: f64) -> Option<Preset> {
+    let mut preset = document.preset(name)?;
+    let density = density.clamp(DENSITY_RANGE.0, DENSITY_RANGE.1);
+    if (preset.density - density).abs() < 1e-9 {
+        return None;
+    }
+    preset.density = density;
+    let mut suffix = format!("_d{:.0}", density * 10.0);
+    loop {
+        let mut base = name.to_owned();
+        base.truncate(NAME_LENGTH.saturating_sub(suffix.len()));
+        let candidate = base + &suffix;
+        if document.preset(&candidate).is_none() {
+            preset.name = candidate;
+            return Some(preset);
+        }
+        suffix.insert(0, '_');
+        if suffix.len() >= NAME_LENGTH {
+            return None;
+        }
+    }
+}
+
+/// The part of a freehand line that keeps its shape within `tolerance` metres.
+fn simplify(points: &[[f64; 2]], tolerance: f64) -> Vec<[f64; 2]> {
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
+        return Vec::new();
+    };
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let off = |p: [f64; 2]| {
+        let along = [last[0] - first[0], last[1] - first[1]];
+        let to = [p[0] - first[0], p[1] - first[1]];
+        let length = along[0] * along[0] + along[1] * along[1];
+        let t = if length > 0.0 {
+            ((to[0] * along[0] + to[1] * along[1]) / length).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (to[0] - along[0] * t).hypot(to[1] - along[1] * t)
+    };
+    let inner = points.iter().enumerate().skip(1).take(points.len() - 2);
+    let furthest = inner
+        .map(|(i, &p)| (i, off(p)))
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    match furthest {
+        Some((i, distance)) if distance > tolerance => {
+            let (before, after) = points.split_at(i);
+            let mut head = simplify(&points[..=before.len()], tolerance);
+            head.pop();
+            head.extend(simplify(after, tolerance));
+            head
+        }
+        _ => vec![first, last],
+    }
+}
+
+fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// What is being drawn with one of these tools.
+#[derive(Debug, Default)]
+pub struct Drawing {
+    /// The points of the river clicked so far.
+    clicked: Vec<[f64; 2]>,
+    /// The line followed by the pressed pointer.
+    freehand: Vec<[f64; 2]>,
+    pressed: bool,
+    dragged: bool,
+    /// Varies from stroke to stroke, so that painting the same place again adds to it.
+    seed: u64,
+}
+
+impl Drawing {
+    pub fn is_pressed(&self) -> bool {
+        self.pressed
+    }
+
+    /// Whether something waits that Esc would drop.
+    pub fn is_pending(&self) -> bool {
+        self.pressed || !self.clicked.is_empty()
+    }
+
+    pub fn cancel(&mut self) {
+        (self.pressed, self.dragged) = (false, false);
+        self.clicked.clear();
+        self.freehand.clear();
+    }
+
+    /// Takes back the last clicked point of a river.
+    pub fn step_back(&mut self) {
+        self.clicked.pop();
+    }
+
+    /// The button went down over the ground at `at`.
+    pub fn press(&mut self, at: [f64; 2]) {
+        (self.pressed, self.dragged) = (true, false);
+        self.freehand = vec![at];
+    }
+
+    /// The pressed pointer is over `at`; `far` says it has left the place of the press.
+    pub fn move_to(&mut self, at: [f64; 2], far: bool) {
+        if !self.pressed {
+            return;
+        }
+        self.dragged |= far;
+        let step = self.freehand.last().map_or(1.0, |&last| distance(last, at));
+        if self.dragged && step >= 1.0 && self.freehand.len() < atlascraft_core::MAX_POINTS {
+            self.freehand.push(at);
+        }
+    }
+
+    /// The button came up. Returns true when what is drawn should now be applied: for a river
+    /// after a drag or a second click on its last point, for the others at once.
+    pub fn release(&mut self, kind: Kind, settings: &Settings) -> bool {
+        if !std::mem::take(&mut self.pressed) {
+            return false;
+        }
+        if kind != Kind::River {
+            return true;
+        }
+        if self.dragged {
+            let line = simplify(&self.freehand, tolerance(settings));
+            self.freehand.clear();
+            self.dragged = false;
+            // A line dragged after clicked points goes on from them and waits to be confirmed.
+            let alone = self.clicked.is_empty();
+            self.clicked.extend(line);
+            return alone;
+        }
+        let Some(&at) = self.freehand.first() else {
+            return false;
+        };
+        self.freehand.clear();
+        if self
+            .clicked
+            .last()
+            .is_some_and(|&last| distance(last, at) < FINISH_DISTANCE)
+        {
+            return self.clicked.len() >= 2;
+        }
+        self.clicked.push(at);
+        false
+    }
+
+    /// The line of the river as drawn so far, up to the pointer at `hover`.
+    pub fn line(&self, settings: &Settings, hover: Option<[f64; 2]>) -> Vec<[f64; 2]> {
+        let mut line = self.clicked.clone();
+        if self.pressed && self.dragged {
+            line.extend(simplify(&self.freehand, tolerance(settings)));
+        } else if !self.clicked.is_empty()
+            && let Some(at) = hover
+            && line
+                .last()
+                .is_some_and(|&l| distance(l, at) >= FINISH_DISTANCE)
+        {
+            line.push(at);
+        }
+        line
+    }
+
+    /// The commands that applying the drawing runs, with the pointer at `hover`; none if there
+    /// is nothing to apply yet.
+    pub fn commands(
+        &self,
+        kind: Kind,
+        settings: &Settings,
+        document: &Document,
+        hover: Option<[f64; 2]>,
+    ) -> Vec<Command> {
+        match kind {
+            Kind::River => {
+                let points = self.line(settings, hover);
+                if points.len() < 2 {
+                    return Vec::new();
+                }
+                vec![Command::RiverAdd {
+                    points,
+                    width: settings.river_width,
+                    depth: settings.river_depth,
+                }]
+            }
+            Kind::Lake => {
+                let point = self.freehand.first().copied().filter(|_| self.pressed);
+                point.or(hover).map_or_else(Vec::new, |point| {
+                    vec![Command::LakeAdd {
+                        point,
+                        level: settings.lake_level as f32,
+                    }]
+                })
+            }
+            Kind::Forest | Kind::Brush => {
+                // Until the button goes down, what a click would do.
+                let points = if self.freehand.is_empty() {
+                    hover.map_or_else(Vec::new, |at| vec![at])
+                } else {
+                    self.freehand.clone()
+                };
+                if points.is_empty() {
+                    return Vec::new();
+                }
+                let paint = |preset: String| Command::BrushPaint {
+                    preset,
+                    points,
+                    radius: settings.radius,
+                    seed: self.seed,
+                };
+                if kind == Kind::Brush {
+                    return vec![paint(settings.preset.clone())];
+                }
+                match thinned(document, &settings.forest, settings.density) {
+                    Some(preset) => {
+                        let name = preset.name.clone();
+                        vec![
+                            Command::BrushPresetCreate(preset),
+                            paint(name.clone()),
+                            Command::BrushPresetDelete { name },
+                        ]
+                    }
+                    None => vec![paint(settings.forest.clone())],
+                }
+            }
+        }
+    }
+
+    /// The drawing was applied.
+    pub fn applied(&mut self) {
+        self.cancel();
+        self.seed = self
+            .seed
+            .wrapping_add(1)
+            .wrapping_mul(0x2545_F491_4F6C_DD1D);
+    }
+}
+
+fn tolerance(settings: &Settings) -> f64 {
+    (settings.river_width / 4.0).max(1.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use atlascraft_core::Library;
+
+    use super::*;
+
+    fn click(drawing: &mut Drawing, kind: Kind, at: [f64; 2]) -> bool {
+        drawing.press(at);
+        drawing.release(kind, &Settings::default())
+    }
+
+    #[test]
+    fn a_river_is_clicked_point_by_point_or_dragged_as_one_line() {
+        let settings = Settings::default();
+        let mut drawing = Drawing::default();
+        assert!(!click(&mut drawing, Kind::River, [0.0, 0.0]));
+        assert!(!click(&mut drawing, Kind::River, [30.0, 0.0]));
+        assert_eq!(drawing.line(&settings, Some([30.0, 20.0])).len(), 3);
+        assert!(click(&mut drawing, Kind::River, [30.5, 0.0]));
+        assert_eq!(drawing.line(&settings, None), [[0.0, 0.0], [30.0, 0.0]]);
+
+        drawing.applied();
+        drawing.press([0.0, 0.0]);
+        for i in 1..=60 {
+            // A bend with a little unsteadiness of the hand.
+            let x = f64::from(i);
+            drawing.move_to(
+                [x, if i % 2 == 0 { 0.3 } else { 0.0 } + (x - 30.0).max(0.0)],
+                true,
+            );
+        }
+        assert!(drawing.release(Kind::River, &settings));
+        let line = drawing.line(&settings, None);
+        assert!((3..6).contains(&line.len()), "{line:?}");
+        assert_eq!(line.first(), Some(&[0.0, 0.0]));
+        assert_eq!(line.last(), Some(&[60.0, 30.3]));
+    }
+
+    #[test]
+    fn a_forest_at_another_density_leaves_no_preset_behind() {
+        let mut document = Document::default();
+        document.set_library(std::sync::Arc::new(Library::builtin(None)));
+        let ground = atlascraft_core::Stroke {
+            mode: atlascraft_core::Mode::Raise,
+            radius: 40.0,
+            hardness: 0.8,
+            shape: atlascraft_core::Shape::Circle,
+            strength: 1.0,
+            points: vec![[32.0, 32.0]],
+            height: None,
+            continues: false,
+        };
+        assert!(document.execute(&Command::Stroke(ground)).is_ok());
+        let mut planted = Vec::new();
+        for density in [2.0, 8.0] {
+            let settings = Settings {
+                density,
+                ..Settings::default()
+            };
+            let mut copy = document.clone();
+            let mut drawing = Drawing::default();
+            drawing.press([32.0, 32.0]);
+            for command in drawing.commands(Kind::Forest, &settings, &copy, None) {
+                assert!(copy.execute(&command).is_ok());
+            }
+            assert_eq!(copy.presets().count(), 0);
+            planted.push(copy.instance_count());
+        }
+        assert!(planted[0] > 0 && planted[1] > planted[0], "{planted:?}");
+    }
+}

@@ -481,45 +481,58 @@ pub type Quad = [[f64; 3]; 4];
 /// The water surface as quads, where it stands above the ground. Level stretches along a row of
 /// cells are one quad.
 pub(crate) fn quads(water: &Terrain, ground: &Terrain) -> Vec<Quad> {
-    let cell = f64::from(water.cell_size());
-    let side = crate::terrain::CHUNK_SAMPLES;
-    let mut quads: Vec<Quad> = Vec::new();
-    for ((cx, cz), _) in water.chunks() {
-        for z in cz * side..(cz + 1) * side {
-            // The level run being grown, as its height; its quad is the last one.
-            let mut run: Option<f32> = None;
-            for x in cx * side..(cx + 1) * side {
-                let corners = [(x, z), (x, z + 1), (x + 1, z + 1), (x + 1, z)];
-                let heights = corners.map(|(x, z)| water.sample(x, z));
-                let [Some(a), Some(b), Some(c), Some(d)] = heights else {
-                    run = None;
-                    continue;
-                };
-                let heights = [a, b, c, d];
-                let shows = corners
-                    .iter()
-                    .zip(heights)
-                    .any(|(&(x, z), level)| ground.sample(x, z).is_some_and(|h| h < level));
-                if !shows {
-                    run = None;
-                    continue;
-                }
-                let level = heights.iter().all(|h| *h == a);
-                if level && run == Some(a) {
-                    if let Some([_, _, south, north]) = quads.last_mut() {
-                        south[0] += cell;
-                        north[0] += cell;
-                    }
-                    continue;
-                }
-                run = level.then_some(a);
-                let mut quad = [[0.0; 3]; 4];
-                for ((slot, (x, z)), height) in quad.iter_mut().zip(corners).zip(heights) {
-                    *slot = [f64::from(x) * cell, f64::from(height), f64::from(z) * cell];
-                }
-                quads.push(quad);
-            }
-        }
+    let mut quads = Vec::new();
+    for (key, _) in water.chunks() {
+        chunk_quads(water, ground, key, &mut quads);
     }
     quads
+}
+
+/// Adds the quads of the cells of one chunk.
+pub(crate) fn chunk_quads(
+    water: &Terrain,
+    ground: &Terrain,
+    (cx, cz): ChunkKey,
+    quads: &mut Vec<Quad>,
+) {
+    if water.chunk((cx, cz)).is_none() {
+        return;
+    }
+    let cell = f64::from(water.cell_size());
+    let side = crate::terrain::CHUNK_SAMPLES;
+    for z in cz * side..(cz + 1) * side {
+        // The level run being grown, as its height; its quad is the last one.
+        let mut run: Option<f32> = None;
+        for x in cx * side..(cx + 1) * side {
+            let corners = [(x, z), (x, z + 1), (x + 1, z + 1), (x + 1, z)];
+            let heights = corners.map(|(x, z)| water.sample(x, z));
+            let [Some(a), Some(b), Some(c), Some(d)] = heights else {
+                run = None;
+                continue;
+            };
+            let heights = [a, b, c, d];
+            let shows = corners
+                .iter()
+                .zip(heights)
+                .any(|(&(x, z), level)| ground.sample(x, z).is_some_and(|h| h < level));
+            if !shows {
+                run = None;
+                continue;
+            }
+            let level = heights.iter().all(|h| *h == a);
+            if level && run == Some(a) {
+                if let Some([_, _, south, north]) = quads.last_mut() {
+                    south[0] += cell;
+                    north[0] += cell;
+                }
+                continue;
+            }
+            run = level.then_some(a);
+            let mut quad = [[0.0; 3]; 4];
+            for ((slot, (x, z)), height) in quad.iter_mut().zip(corners).zip(heights) {
+                *slot = [f64::from(x) * cell, f64::from(height), f64::from(z) * cell];
+            }
+            quads.push(quad);
+        }
+    }
 }

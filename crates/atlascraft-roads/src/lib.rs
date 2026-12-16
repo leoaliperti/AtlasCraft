@@ -18,7 +18,16 @@ pub mod stroke;
 pub trait Terrain {
     /// Height at (`x`, `z`), or `None` where there is no ground (sea, holes).
     fn height(&self, x: f64, z: f64) -> Option<f64>;
+
+    /// Height of the water surface at (`x`, `z`). Where it stands above the ground, roads
+    /// cross on a bridge.
+    fn water(&self, _x: f64, _z: f64) -> Option<f64> {
+        None
+    }
 }
+
+/// Height the road keeps above water it crosses.
+pub const WATER_CLEARANCE: f64 = 1.5;
 
 impl<F: Fn(f64, f64) -> Option<f64>> Terrain for F {
     fn height(&self, x: f64, z: f64) -> Option<f64> {

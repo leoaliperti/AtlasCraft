@@ -15,7 +15,7 @@ const BED: f64 = 0.05;
 pub const MAX_REACH: f64 = 40.0;
 
 /// A flat piece of road the ground must meet.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Footprint {
     pub triangle: [[f64; 3]; 3],
     /// Footpaths dig but never fill.
@@ -94,12 +94,10 @@ impl Earthworks {
     }
 
     /// New ground height at (`x`, `z`) where the natural height is `ground`.
-    /// Cost is linear in the footprints: for many cells, take [`Self::near`]
-    /// of each chunk first.
+    /// Cost is linear in the footprints: for many cells use [`grade`].
     pub fn apply(&self, x: f64, z: f64, ground: f64) -> f64 {
         let p = geom::pt(x, z);
-        let mut flat: Option<(f64, f64, bool)> = None;
-        let (mut lower, mut upper) = (f64::NEG_INFINITY, f64::INFINITY);
+        let mut sample = Sample::default();
         for f in &self.footprints {
             let [a, b, c] = f.triangle;
             let outside = |i: usize, v: f64| {
@@ -108,28 +106,149 @@ impl Earthworks {
             if outside(0, x) || outside(2, z) {
                 continue;
             }
-            let (distance, road) = measure(&f.triangle, p);
-            let level = road - BED;
-            if distance <= SHOULDER {
-                // The nearest wins; where roads overlap, the lower one.
-                if flat.is_none_or(|(d, h, _)| {
-                    distance < d - 1e-9 || (distance <= d + 1e-9 && level < h)
-                }) {
-                    flat = Some((distance, level, f.cut_only));
-                }
-            } else if distance <= MAX_REACH {
-                let outer = distance - SHOULDER;
-                upper = upper.min(level + outer / self.cut_run);
-                if !f.cut_only {
-                    lower = lower.max(level - outer / self.fill_run);
+            sample.add(f, p, self.cut_run, self.fill_run);
+        }
+        sample.height(ground)
+    }
+}
+
+/// What the footprints near one place ask of it.
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    /// Distance, height and `cut_only` of the road bed here.
+    flat: Option<(f64, f64, bool)>,
+    lower: f64,
+    upper: f64,
+}
+
+impl Default for Sample {
+    fn default() -> Self {
+        Self {
+            flat: None,
+            lower: f64::NEG_INFINITY,
+            upper: f64::INFINITY,
+        }
+    }
+}
+
+impl Sample {
+    fn add(&mut self, f: &Footprint, p: Point, cut_run: f64, fill_run: f64) {
+        let (distance, road) = measure(&f.triangle, p);
+        let level = road - BED;
+        if distance <= SHOULDER {
+            // The nearest wins; where roads overlap, the lower one.
+            if self
+                .flat
+                .is_none_or(|(d, h, _)| distance < d - 1e-9 || (distance <= d + 1e-9 && level < h))
+            {
+                self.flat = Some((distance, level, f.cut_only));
+            }
+        } else if distance < MAX_REACH {
+            let outer = distance - SHOULDER;
+            // Slopes steepen towards the farthest reach, so that a tall one meets the ground
+            // instead of ending in a step.
+            let steepen = 1.0 / (1.0 - (distance / MAX_REACH).powi(4));
+            self.upper = self.upper.min(level + outer / cut_run * steepen);
+            if !f.cut_only {
+                self.lower = self.lower.max(level - outer / fill_run * steepen);
+            }
+        }
+    }
+
+    fn height(&self, ground: f64) -> f64 {
+        match self.flat {
+            Some((_, level, true)) => ground.min(level),
+            Some((_, level, false)) => level,
+            None if self.lower > self.upper => 0.5 * (self.lower + self.upper),
+            None => ground.max(self.lower).min(self.upper),
+        }
+    }
+}
+
+/// A square grid of ground samples, row by row along x.
+#[derive(Debug, Clone, Copy)]
+pub struct Grid {
+    /// Position of the first sample.
+    pub origin: Point,
+    /// Metres between samples.
+    pub spacing: f64,
+    /// Samples along one side.
+    pub side: usize,
+}
+
+/// A sample after the earthworks.
+#[derive(Debug, Clone, Copy)]
+pub struct Graded {
+    pub height: f64,
+    /// The sample is on the road bed (the paved surface or its shoulder).
+    pub bed: bool,
+}
+
+impl Earthworks {
+    /// [`Earthworks::apply`] over a whole grid, visiting for each footprint only the samples
+    /// it can change. `ground` holds NaN where there is no ground; it stays NaN.
+    pub fn grade(&self, grid: Grid, ground: &[f64]) -> Vec<Graded> {
+        let (low, high) = ground
+            .iter()
+            .filter(|h| h.is_finite())
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &h| {
+                (lo.min(h), hi.max(h))
+            });
+        let mut samples = vec![Sample::default(); ground.len()];
+        let last = grid.side.saturating_sub(1) as f64;
+        for f in &self.footprints {
+            if low > high {
+                break;
+            }
+            let levels = f.triangle.map(|p| p[1] - BED);
+            let bottom = levels[0].min(levels[1]).min(levels[2]);
+            let top = levels[0].max(levels[1]).max(levels[2]);
+            // Farther than this the slopes stay clear of the ground of this grid.
+            let cut = (high - bottom) * self.cut_run;
+            let fill = if f.cut_only {
+                0.0
+            } else {
+                (top - low) * self.fill_run
+            };
+            let reach = (SHOULDER + cut.max(fill).max(0.0) + 1.0).min(MAX_REACH);
+            let (lo, hi) = geom::bounding_box(&f.triangle.map(xz));
+            let range = |from: f64, to: f64, origin: f64| {
+                let first = ((from - reach - origin) / grid.spacing).ceil().max(0.0);
+                let end = ((to + reach - origin) / grid.spacing).floor().min(last);
+                (first <= end).then_some(first as usize..=end as usize)
+            };
+            let (Some(xs), Some(zs)) = (
+                range(lo.x, hi.x, grid.origin.x),
+                range(lo.z, hi.z, grid.origin.z),
+            ) else {
+                continue;
+            };
+            for iz in zs {
+                for ix in xs.clone() {
+                    let index = iz * grid.side + ix;
+                    let p = geom::pt(
+                        grid.origin.x + ix as f64 * grid.spacing,
+                        grid.origin.z + iz as f64 * grid.spacing,
+                    );
+                    if let Some(sample) = samples.get_mut(index)
+                        && ground.get(index).is_some_and(|h| h.is_finite())
+                    {
+                        sample.add(f, p, self.cut_run, self.fill_run);
+                    }
                 }
             }
         }
-        match flat {
-            Some((_, level, true)) => ground.min(level),
-            Some((_, level, false)) => level,
-            None if lower > upper => 0.5 * (lower + upper),
-            None => ground.max(lower).min(upper),
-        }
+        samples
+            .iter()
+            .zip(ground)
+            .map(|(sample, &ground)| Graded {
+                height: if ground.is_finite() {
+                    sample.height(ground)
+                } else {
+                    ground
+                },
+                bed: sample.flat.is_some(),
+            })
+            .collect()
     }
 }

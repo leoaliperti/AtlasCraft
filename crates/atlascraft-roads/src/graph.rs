@@ -20,6 +20,8 @@ pub const PATH_WIDTHS: std::ops::RangeInclusive<f64> = 0.9..=3.25;
 pub const SIDEWALK_WIDTH: f64 = 1.5;
 /// Accepted sidewalk widths in metres.
 pub const SIDEWALK_WIDTHS: std::ops::RangeInclusive<f64> = 0.5..=10.0;
+/// Accepted slope limits, as rise over run.
+pub const MAX_SLOPES: std::ops::RangeInclusive<f64> = 0.001..=1.0;
 /// Most lanes per direction.
 pub const MAX_LANES: u8 = 3;
 
@@ -63,6 +65,7 @@ pub enum Elevation {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CornerStyle {
     /// The road curves through the node; junction corners are rounded.
     #[default]
@@ -83,6 +86,7 @@ pub enum Sidewalk {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TrafficSide {
     #[default]
     Right,
@@ -224,10 +228,12 @@ struct RawNetwork {
     next_segment: u32,
     traffic: TrafficSide,
     default_sidewalk: f64,
+    #[serde(default)]
+    max_slope: Option<f64>,
 }
 
 /// The road graph of a map.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawNetwork")]
 pub struct Network {
     nodes: BTreeMap<NodeId, Node>,
@@ -236,6 +242,8 @@ pub struct Network {
     next_segment: u32,
     traffic: TrafficSide,
     default_sidewalk: f64,
+    /// Steepest grade (rise over run) roads may have; the ground is cut and filled for it.
+    max_slope: Option<f64>,
     #[serde(skip)]
     adjacency: BTreeMap<NodeId, Vec<SegmentId>>,
 }
@@ -249,6 +257,7 @@ impl Default for Network {
             next_segment: 0,
             traffic: TrafficSide::Right,
             default_sidewalk: SIDEWALK_WIDTH,
+            max_slope: None,
             adjacency: BTreeMap::new(),
         }
     }
@@ -267,7 +276,9 @@ impl TryFrom<RawNetwork> for Network {
             return Err(RoadError::Invalid("id counter"));
         }
         check_sidewalk(Sidewalk::Width(raw.default_sidewalk))?;
+        check_max_slope(raw.max_slope)?;
         let mut net = Network {
+            max_slope: raw.max_slope,
             next_node: raw.next_node,
             next_segment: raw.next_segment,
             traffic: raw.traffic,
@@ -319,6 +330,13 @@ fn check_sidewalk(sidewalk: Sidewalk) -> Result<(), RoadError> {
         Sidewalk::Width(w) if !SIDEWALK_WIDTHS.contains(&w) => {
             Err(RoadError::Invalid("sidewalk width"))
         }
+        _ => Ok(()),
+    }
+}
+
+fn check_max_slope(slope: Option<f64>) -> Result<(), RoadError> {
+    match slope {
+        Some(s) if !MAX_SLOPES.contains(&s) => Err(RoadError::Invalid("maximum slope")),
         _ => Ok(()),
     }
 }
@@ -433,6 +451,16 @@ impl Network {
     pub fn set_default_sidewalk(&mut self, width: f64) -> Result<(), RoadError> {
         check_sidewalk(Sidewalk::Width(width))?;
         self.default_sidewalk = width;
+        Ok(())
+    }
+
+    pub fn max_slope(&self) -> Option<f64> {
+        self.max_slope
+    }
+
+    pub fn set_max_slope(&mut self, slope: Option<f64>) -> Result<(), RoadError> {
+        check_max_slope(slope)?;
+        self.max_slope = slope;
         Ok(())
     }
 

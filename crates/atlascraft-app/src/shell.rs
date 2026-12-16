@@ -13,6 +13,7 @@ use craft::ui::choice::{Segmented, Switch};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Text};
 use craft::ui::form::{SliderField, SliderFieldLayout};
+use craft::ui::pickers::Select;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{AppShell, Slot, SlotSize};
 use craft::ui::text::TextField;
@@ -23,9 +24,11 @@ use eframe::egui_wgpu::RenderState;
 use crate::agents::{self, Agents};
 use crate::asset_panel::AssetPanel;
 use crate::brush::{Brush, SIZE_RANGE};
+use crate::brush_panel::BrushPanel;
 use crate::files::{Files, Next};
 use crate::i18n::Translator;
-use crate::session::Session;
+use crate::nature::{self, Kind, Settings, preset_label};
+use crate::session::{Erase, Session};
 use crate::view::{self, MapView, OBJECT_REFUSED};
 
 /// Cells along a side of the demonstration terrain.
@@ -37,6 +40,8 @@ enum Use {
     /// Selects and moves objects.
     Select,
     Paint(Mode),
+    /// Draws water or scatters instances.
+    Draw(Kind),
 }
 
 /// A tool of the left rail.
@@ -55,6 +60,10 @@ const fn paint(mode: Mode, key: Key) -> Option<(Use, Key)> {
     Some((Use::Paint(mode), key))
 }
 
+const fn draws(kind: Kind, key: Key) -> Option<(Use, Key)> {
+    Some((Use::Draw(kind), key))
+}
+
 /// The tools of the plan, and the one that selects.
 pub const TOOLS: [Tool; 12] = [
     tool("Select", "selection_arrow", Some((Use::Select, Key::V))),
@@ -66,13 +75,13 @@ pub const TOOLS: [Tool; 12] = [
         "align_edge_bottom",
         paint(Mode::Flatten, Key::Num4),
     ),
-    tool("River", "spline", None),
-    tool("Lake", "droplet", None),
-    tool("Forest", "sparkles", None),
+    tool("River", "spline", draws(Kind::River, Key::Num6)),
+    tool("Lake", "droplet", draws(Kind::Lake, Key::Num7)),
+    tool("Forest", "sparkles", draws(Kind::Forest, Key::Num8)),
     tool("Road", "route_straight", None),
     tool("Path", "route_curved", None),
     tool("Eraser", "eraser", paint(Mode::Erase, Key::Num5)),
-    tool("Programmable brush", "brush", None),
+    tool("Programmable brush", "brush", draws(Kind::Brush, Key::B)),
 ];
 
 /// The brush settings of the options bar.
@@ -85,6 +94,7 @@ const SIDE_WIDTH: f32 = 280.0;
 enum SideTab {
     Chat,
     Assets,
+    Brush,
 }
 
 /// What a button or a shortcut asks for.
@@ -106,6 +116,11 @@ pub struct Shell {
     brush: Brush,
     /// The select tool is in use instead of the brush.
     selecting: bool,
+    /// A water or scatter tool is in use instead of the terrain brush.
+    drawing: Option<Kind>,
+    settings: Settings,
+    erase: Erase,
+    brushes: BrushPanel,
     /// The options bar's flag: new objects may change the ground.
     adapt_terrain: bool,
     assets: AssetPanel,
@@ -147,6 +162,10 @@ impl Shell {
             files,
             brush: Brush::default(),
             selecting: false,
+            drawing: None,
+            settings: Settings::default(),
+            erase: Erase::default(),
+            brushes: BrushPanel::default(),
             adapt_terrain: true,
             assets: AssetPanel::default(),
             agents,
@@ -268,6 +287,7 @@ impl Shell {
                 |ui, _, shell: &mut Shell| status_bar(ui, shell),
             )
             .body(|ui, _, shell: &mut Shell| {
+                tool_bar(ui, shell);
                 agent_bar(ui, shell);
                 let options = view::Options {
                     translator: &shell.translator,
@@ -275,6 +295,9 @@ impl Shell {
                     selecting: shell.selecting,
                     adapt_terrain: shell.adapt_terrain,
                     blocked: shell.files.busy(),
+                    tool: shell.drawing.filter(|_| !shell.selecting),
+                    settings: &shell.settings,
+                    erase: shell.erase,
                 };
                 let before = shell.session.revision();
                 let edited = shell.view.show(ui, &mut shell.session, options);
@@ -284,6 +307,10 @@ impl Shell {
                 }
                 if let Err((what, error)) = edited {
                     shell.refused(what, &error);
+                }
+                if let Some(note) = shell.view.take_note() {
+                    shell.files.message = Some(note);
+                    ui.ctx().request_repaint();
                 }
             })
             .show(ui, self);
@@ -295,7 +322,8 @@ impl Shell {
 
     fn refused(&mut self, what: &'static str, error: &CommandError) {
         let what = self.translator.t(what);
-        self.files.message = Some(format!("{what}: {error}"));
+        let why = nature::explain(&self.translator, error);
+        self.files.message = Some(format!("{what}: {why}"));
     }
 
     fn run(&mut self, action: Action, context: &egui::Context) {
@@ -368,10 +396,10 @@ impl Shell {
                 }
             }
             if pressed(Modifiers::NONE, Key::OpenBracket) {
-                self.brush.resize(false);
+                self.resize(false);
             }
             if pressed(Modifiers::NONE, Key::CloseBracket) {
-                self.brush.resize(true);
+                self.resize(true);
             }
         }
         for action in actions {
@@ -381,8 +409,31 @@ impl Shell {
 
     fn take_up(&mut self, works: Use) {
         self.selecting = works == Use::Select;
-        if let Use::Paint(mode) = works {
-            self.brush.mode = mode;
+        match works {
+            Use::Select => {}
+            Use::Paint(mode) => (self.brush.mode, self.drawing) = (mode, None),
+            Use::Draw(kind) => self.drawing = Some(kind),
+        }
+        if works == Use::Draw(Kind::Brush) {
+            self.side_tab = SideTab::Brush;
+        }
+    }
+
+    /// Makes the tool in hand a step smaller or larger: what `[` and `]` do.
+    fn resize(&mut self, larger: bool) {
+        let sign = if larger { 1.0 } else { -1.0 };
+        let settings = &mut self.settings;
+        match self.drawing.filter(|_| !self.selecting) {
+            None => self.brush.resize(larger),
+            Some(Kind::River) => {
+                settings.river_width = (settings.river_width + sign).clamp(1.0, 100.0);
+            }
+            Some(Kind::Lake) => {
+                settings.lake_level = (settings.lake_level + 0.5 * sign).clamp(-20.0, 200.0);
+            }
+            Some(Kind::Forest | Kind::Brush) => {
+                settings.radius = (settings.radius + 2.0 * sign).clamp(1.0, 256.0);
+            }
         }
     }
 
@@ -439,11 +490,6 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
     let label = t.t("Options").to_owned();
     let language = t.t("Language").to_owned();
     let allow = t.t("Allow agents").to_owned();
-    let adapt = t.t("Adapt terrain").to_owned();
-    let shapes = [
-        Entry::new(Shape::Circle, t.t("Circle").to_owned()),
-        Entry::new(Shape::Square, t.t("Square").to_owned()),
-    ];
     let commands = [
         ("new_file", t.t("New (Ctrl+N)"), Action::File(Next::New)),
         (
@@ -456,11 +502,7 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
         ("redo", t.t("Redo (Ctrl+Y)"), Action::Redo),
     ]
     .map(|(icon, name, action)| (icon, name.to_owned(), action));
-    let [size, hardness, shape, strength] = BRUSH_OPTIONS.map(|name| t.t(name).to_owned());
     let inside = shell.view.is_inside();
-    let placing = shell.selecting || shell.side_tab == SideTab::Assets;
-    let brush = &mut shell.brush;
-    let adapt_terrain = &mut shell.adapt_terrain;
     let agents = &mut shell.agents;
     let mut clicked = None;
     Bar::new(label, BarKind::Options)
@@ -489,44 +531,151 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
                     clicked = Some(*action);
                 }
             }
-            Divider::vertical().show(ui);
-            // The settings of the brush, or of placing objects, whichever is going on.
+        });
+    shell.translator.set_lang(lang);
+    if let Some(action) = clicked {
+        shell.run(action, ui.ctx());
+    }
+}
+
+/// The settings of the tool in hand, in a bar above the map that goes on to a second line when
+/// it must.
+fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
+    let t = &shell.translator;
+    let tool_settings = t.t("Tool settings").to_owned();
+    let adapt = t.t("Adapt terrain").to_owned();
+    let shapes = [
+        Entry::new(Shape::Circle, t.t("Circle").to_owned()),
+        Entry::new(Shape::Square, t.t("Square").to_owned()),
+    ];
+    let [size, hardness, shape, strength] = BRUSH_OPTIONS.map(|name| t.t(name).to_owned());
+    let inside = shell.view.is_inside();
+    let drawing = shell.drawing.filter(|_| !shell.selecting);
+    let placing = shell.selecting || (drawing.is_none() && shell.side_tab == SideTab::Assets);
+    let presets = nature::presets(shell.session.document());
+    // A preset that was deleted or undone cannot stay in hand.
+    if !presets.iter().any(|p| p.name == shell.settings.preset) {
+        shell.settings.preset.clone_from(&shell.settings.forest);
+    }
+    let preset_entries = |forests: bool| -> Vec<Entry<String>> {
+        presets
+            .iter()
+            .filter(|p| !forests || p.name.starts_with("forest_"))
+            .map(|p| Entry::new(p.name.clone(), preset_label(t, &p.name)))
+            .collect()
+    };
+    let (forests, all_presets) = (preset_entries(true), preset_entries(false));
+    let words = [
+        "Width",
+        "Depth",
+        "Level",
+        "Preset",
+        "Density (per 100 m²)",
+        "Radius",
+        "Edit brush",
+        "Terrain",
+        "Vegetation",
+        "Water",
+        "Objects",
+    ]
+    .map(|key| t.t(key).to_owned());
+    let [
+        width,
+        depth,
+        level,
+        preset,
+        density,
+        radius,
+        edit_brush,
+        terrain,
+        vegetation,
+        water,
+        objects,
+    ] = words;
+    let settings = &mut shell.settings;
+    let erase = &mut shell.erase;
+    let side_tab = &mut shell.side_tab;
+    let brush = &mut shell.brush;
+    let adapt_terrain = &mut shell.adapt_terrain;
+    Bar::new(tool_settings, BarKind::Options)
+        .wrap()
+        .show(ui, |ui, _| {
+            if inside {
+                ui.disable();
+            }
+            // The settings of the tool in hand, or of placing objects.
             if placing {
                 Switch::new(Bind::bound(adapt_terrain))
                     .label(adapt.clone())
                     .show(ui);
                 return;
             }
-            number(
-                ui,
-                &size,
-                "m",
-                &mut brush.size,
-                SIZE_RANGE,
-                SliderScale::Log,
-            );
-            number(
-                ui,
-                &hardness,
-                "%",
-                &mut brush.hardness,
-                (0.0, 100.0),
-                SliderScale::Linear,
-            );
-            Segmented::new(shape.clone(), Bind::bound(&mut brush.shape), &shapes).show(ui);
-            number(
-                ui,
-                &strength,
-                "%",
-                &mut brush.strength,
-                (1.0, 100.0),
-                SliderScale::Linear,
-            );
+            let linear = SliderScale::Linear;
+            let log = SliderScale::Log;
+            match drawing {
+                Some(Kind::River) => {
+                    let value = &mut settings.river_width;
+                    number(ui, &width, "m", value, (1.0, 100.0), 1.0, log);
+                    let value = &mut settings.river_depth;
+                    number(ui, &depth, "m", value, (0.25, 20.0), 0.25, log);
+                }
+                Some(Kind::Lake) => {
+                    let value = &mut settings.lake_level;
+                    number(ui, &level, "m", value, (-20.0, 200.0), 0.5, linear);
+                }
+                Some(Kind::Forest) => {
+                    Text::new(preset.clone()).show(ui);
+                    let before = settings.forest.clone();
+                    Select::new(preset.clone(), Bind::bound(&mut settings.forest), &forests)
+                        .show(ui);
+                    // Each forest starts at its own density.
+                    if settings.forest != before
+                        && let Some(chosen) = presets.iter().find(|p| p.name == settings.forest)
+                    {
+                        settings.density = chosen.density;
+                    }
+                    let value = &mut settings.density;
+                    number(ui, &density, "", value, (0.5, 40.0), 0.5, log);
+                    let value = &mut settings.radius;
+                    number(ui, &radius, "m", value, (1.0, 256.0), 1.0, log);
+                }
+                Some(Kind::Brush) => {
+                    Text::new(preset.clone()).show(ui);
+                    Select::new(
+                        preset.clone(),
+                        Bind::bound(&mut settings.preset),
+                        &all_presets,
+                    )
+                    .show(ui);
+                    let value = &mut settings.radius;
+                    number(ui, &radius, "m", value, (1.0, 256.0), 1.0, log);
+                    if Button::new(edit_brush.clone()).show(ui).clicked() {
+                        *side_tab = SideTab::Brush;
+                    }
+                }
+                None => {
+                    number(ui, &size, "m", &mut brush.size, SIZE_RANGE, 1.0, log);
+                    if brush.mode == Mode::Erase {
+                        Segmented::new(shape.clone(), Bind::bound(&mut brush.shape), &shapes)
+                            .show(ui);
+                        for (name, on) in [
+                            (&terrain, &mut erase.ground),
+                            (&vegetation, &mut erase.vegetation),
+                            (&water, &mut erase.water),
+                            (&objects, &mut erase.objects),
+                        ] {
+                            Switch::new(Bind::bound(on)).label(name.clone()).show(ui);
+                        }
+                        return;
+                    }
+                    let value = &mut brush.hardness;
+                    number(ui, &hardness, "%", value, (0.0, 100.0), 1.0, linear);
+                    Segmented::new(shape.clone(), Bind::bound(&mut brush.shape), &shapes).show(ui);
+                    let value = &mut brush.strength;
+                    number(ui, &strength, "%", value, (1.0, 100.0), 1.0, linear);
+                }
+            }
         });
-    shell.translator.set_lang(lang);
-    if let Some(action) = clicked {
-        shell.run(action, ui.ctx());
-    }
 }
 
 /// A named slider with a number field.
@@ -536,6 +685,7 @@ fn number(
     unit: &str,
     value: &mut f64,
     (min, max): (f64, f64),
+    step: f64,
     scale: SliderScale,
 ) {
     Text::new(name.to_owned()).show(ui);
@@ -544,7 +694,7 @@ fn number(
         .short(true)
         .field_sizing(Sizing::Content)
         .scale(scale)
-        .step(1.0)
+        .step(step)
         .unit(unit.to_owned())
         .show(ui);
 }
@@ -554,6 +704,7 @@ fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
         translator,
         brush,
         selecting,
+        drawing,
         view,
         ..
     } = shell;
@@ -592,7 +743,8 @@ fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
                 .tooltip(format!("{name} ({})", key.name()))
                 .selected(match works {
                     Use::Select => *selecting,
-                    Use::Paint(mode) => !*selecting && brush.mode == mode,
+                    Use::Paint(mode) => !*selecting && drawing.is_none() && brush.mode == mode,
+                    Use::Draw(kind) => !*selecting && *drawing == Some(kind),
                 })
                 .show(ui);
             if response.clicked() {
@@ -624,11 +776,16 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
         assets,
         agents,
         view,
+        brushes,
+        settings,
+        session,
+        files,
         ..
     } = shell;
     let entries = [
         Entry::new(SideTab::Chat, translator.t("Chat").to_owned()),
         Entry::new(SideTab::Assets, translator.t("Assets").to_owned()),
+        Entry::new(SideTab::Brush, translator.t("Brush").to_owned()),
     ];
     Segmented::new(
         translator.t("Side panel").to_owned(),
@@ -646,6 +803,25 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
             if let Some(asset) = assets.show(ui, library, translator) {
                 view.start_add(ui.ctx(), asset);
             }
+        }
+        SideTab::Brush => {
+            let Some(library) = &agents.library else {
+                return;
+            };
+            let enabled = !view.is_inside() && !files.busy();
+            ui.add_enabled_ui(enabled, |ui| {
+                let document = session.document();
+                let command = brushes.show(ui, document, library, &mut settings.preset, translator);
+                if let Some(command) = command {
+                    if let Err(error) = session.edit(&command) {
+                        let what = translator.t("Could not save the brush");
+                        files.message = Some(format!("{what}: {error}"));
+                    } else {
+                        files.message = None;
+                    }
+                    ui.ctx().request_repaint();
+                }
+            });
         }
     }
 }
@@ -725,6 +901,10 @@ fn status_bar(ui: &mut Ui, shell: &mut Shell) {
     items.insert(0, agent_status(&shell.agents, &shell.translator));
     items.insert(0, shell.file_name());
     if let Some(message) = &shell.files.message {
+        // A message needs the room of the measurements at the end.
+        if !shell.view.is_inside() {
+            items.truncate(items.len().saturating_sub(3));
+        }
         items.insert(1, message.clone());
     }
     let label = shell.translator.t("Status").to_owned();

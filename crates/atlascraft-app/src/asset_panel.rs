@@ -36,7 +36,7 @@ pub struct AssetPanel {
 }
 
 /// The name of an asset in the interface language, else in English.
-fn name<'a>(asset: &'a Asset, language: &str) -> &'a str {
+pub fn name<'a>(asset: &'a Asset, language: &str) -> &'a str {
     let names = &asset.info().name;
     names
         .get(language)

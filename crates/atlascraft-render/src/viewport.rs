@@ -1,9 +1,11 @@
-//! Draws the terrain, the placed objects, the sea, the ground grid and the brush outline into an offscreen texture.
+//! Draws the terrain, the placed objects, the painted instances, the water, the ground grid and
+//! the brush outline into an offscreen texture.
 //! Nothing is drawn until the owner asks for it, so an idle viewport costs no GPU time.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use atlascraft_core::{ChunkKey, Terrain};
+use atlascraft_core::water::Quad;
+use atlascraft_core::{ChunkKey, Scattered, Terrain};
 use glam::Vec3;
 use wgpu::util::DeviceExt as _;
 
@@ -11,6 +13,8 @@ use crate::Camera;
 use crate::camera::may_see;
 use crate::mesh::{Vertex, chunk_mesh};
 use crate::objects::{self, Instance, Objects};
+use crate::scatter::{self, Scatter};
+use crate::water::{self, Water};
 
 /// Format of the colour texture; the values in it are ready for display.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -62,6 +66,10 @@ pub struct Viewport {
     sea_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
     object_pipeline: wgpu::RenderPipeline,
+    water_pipeline: wgpu::RenderPipeline,
+    scatter_pipeline: wgpu::RenderPipeline,
+    water: Water,
+    scatter: Scatter,
     ghost_pipeline: wgpu::RenderPipeline,
     objects: Objects,
     uniform: wgpu::Buffer,
@@ -188,6 +196,22 @@ impl Viewport {
             None,
             true,
         );
+        let water_pipeline = pipeline(
+            "water",
+            "water_vertex",
+            "water_fragment",
+            &[Some(water::layout())],
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            false,
+        );
+        let scatter_pipeline = pipeline(
+            "scatter",
+            "scatter_vertex",
+            "object_fragment",
+            &scatter::layouts(),
+            None,
+            true,
+        );
         // Writes depth so that only the front of the ghost shows.
         let ghost_pipeline = pipeline(
             "ghost",
@@ -203,6 +227,10 @@ impl Viewport {
             sea_pipeline,
             grid_pipeline,
             object_pipeline,
+            water_pipeline,
+            scatter_pipeline,
+            water: Water::default(),
+            scatter: Scatter::default(),
             ghost_pipeline,
             objects: Objects::default(),
             uniform,
@@ -212,9 +240,27 @@ impl Viewport {
         }
     }
 
-    /// Uploads a whole map in place of the previous one.
+    /// Puts `quads` in place of the river and lake surface of a chunk.
+    pub fn set_water(&mut self, device: &wgpu::Device, chunk: ChunkKey, quads: &[Quad]) {
+        self.water.set(device, chunk, quads);
+    }
+
+    /// Puts `instances` in place of the painted instances of a square of the map.
+    pub fn set_scatter(
+        &mut self,
+        device: &wgpu::Device,
+        square: (i32, i32),
+        instances: &[Scattered<'_>],
+    ) {
+        self.scatter.set(device, square, instances);
+    }
+
+    /// Uploads a whole map in place of the previous one. Its water and painted instances are
+    /// dropped; set them again.
     pub fn load(&mut self, device: &wgpu::Device, terrain: &Terrain) {
         self.chunks.clear();
+        self.water.clear();
+        self.scatter.clear();
         let keys = terrain.chunks().map(|(key, _)| key).collect();
         self.update(device, terrain, &keys);
     }
@@ -394,11 +440,15 @@ impl Viewport {
             }
             pass.set_pipeline(&self.object_pipeline);
             self.objects.draw_solid(&mut pass);
+            pass.set_pipeline(&self.scatter_pipeline);
+            self.scatter.draw(&mut pass, view_projection, camera.eye);
             // The sea and the grid are transparent, so they go after everything opaque.
             if sea {
                 pass.set_pipeline(&self.sea_pipeline);
                 pass.draw(0..6, 0..1);
             }
+            pass.set_pipeline(&self.water_pipeline);
+            self.water.draw(&mut pass, view_projection);
             pass.set_pipeline(&self.grid_pipeline);
             pass.draw(0..6, 0..1);
             if self.objects.has_ghost() {

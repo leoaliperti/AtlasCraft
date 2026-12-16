@@ -251,3 +251,41 @@ fn placed_objects_are_bumped_into_and_stood_on() {
     let on_top = Player::spawn(&world, 10.0, 0.0, EAST);
     assert_eq!(on_top.feet().y, 4.0);
 }
+
+#[test]
+fn a_bridge_is_walked_over_instead_of_falling_in_the_river() {
+    let mut map = Document::default();
+    let ground = Stroke {
+        mode: Paint::Flatten,
+        radius: 60.0,
+        hardness: 1.0,
+        shape: Shape::Square,
+        strength: 1.0,
+        points: vec![[0.0, 0.0]],
+        height: Some(4.0),
+        continues: false,
+    };
+    assert!(map.execute(&Command::Stroke(ground)).is_ok());
+    let river = Command::RiverAdd {
+        points: vec![[0.0, -40.0], [0.0, 40.0]],
+        width: 16.0,
+        depth: 3.0,
+    };
+    assert!(map.execute(&river).is_ok());
+    let road = serde_json::from_value(serde_json::json!(
+        {"type": "road_draw", "points": [[-50.0, 0.0], [50.0, 0.0]]}
+    ));
+    assert!(road.is_ok_and(|road| map.execute(&road).is_ok()));
+    let solids = map.solids();
+    let solids = solids.as_slice();
+    static SEA: Sea = Sea;
+    let world: [&dyn Collider; 3] = [map.terrain(), &SEA, &solids];
+    let mut player = Player::spawn(&world, -30.0, 0.0, EAST);
+    let mut lowest = f32::MAX;
+    for _ in 0..600 {
+        player.update(&world, &AHEAD, 1.0 / 60.0);
+        lowest = lowest.min(player.feet().y);
+    }
+    assert!(player.feet().x > 8.0, "{}", player.feet());
+    assert!(lowest > 3.5, "fell to {lowest}");
+}

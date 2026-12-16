@@ -2,8 +2,10 @@
 
 use glam::Vec3;
 
-use crate::Terrain;
+use atlascraft_roads::mesh::Material;
+
 use crate::terrain::normal_from;
+use crate::{Document, Terrain};
 
 /// sRGB colour of the empty map, which becomes sea.
 pub const SEA_COLOR: [u8; 3] = [24, 52, 84];
@@ -115,6 +117,39 @@ pub fn top_down(
     picture
 }
 
+/// sRGB colour of a road surface.
+pub fn road_color(material: Material) -> [u8; 3] {
+    match material {
+        Material::Asphalt => [74, 74, 80],
+        Material::Footpath => [172, 140, 102],
+        Material::Marking => [232, 232, 224],
+        Material::Sidewalk => [188, 186, 180],
+        Material::Island => [104, 146, 72],
+        Material::Concrete => [150, 148, 142],
+    }
+}
+
+/// Draws the roads of `document` on a picture made by [`top_down`] for the same area. Higher
+/// surfaces cover lower ones.
+pub fn draw_roads(picture: &mut Picture, min: [f64; 2], max: [f64; 2], document: &Document) {
+    let mut triangles = Vec::new();
+    for (&material, mesh) in &document.road_geometry().meshes.0 {
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = triangle.map(|i| mesh.positions.get(i as usize).copied());
+            let (Some(a), Some(b), Some(c)) = (a, b, c) else {
+                continue;
+            };
+            triangles.push((a[1] + b[1] + c[1], material, [a, b, c]));
+        }
+    }
+    // Paint lies 2 cm over its road, so it stays on top of it.
+    triangles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, material, corners) in triangles {
+        let polygon = corners.map(|p| [p[0] as f32, p[2] as f32]);
+        fill_polygon(picture, min, max, &polygon, road_color(material), 255);
+    }
+}
+
 /// Draws a polygon of world `[x, z]` positions on a picture made by [`top_down`] for the same
 /// area: filled, with a darker outline.
 pub fn draw_footprint(
@@ -123,6 +158,38 @@ pub fn draw_footprint(
     max: [f64; 2],
     polygon: &[[f32; 2]],
     color: [u8; 3],
+) {
+    let scale = [
+        f64::from(picture.width) / (max[0] - min[0]),
+        f64::from(picture.height) / (max[1] - min[1]),
+    ];
+    let points: Vec<[f64; 2]> = polygon
+        .iter()
+        .map(|p| [0, 1].map(|a| (f64::from(p[a]) - min[a]) * scale[a]))
+        .collect();
+    let edges = || points.iter().zip(points.iter().cycle().skip(1));
+    fill_polygon(picture, min, max, polygon, color, 220);
+    let dark = color.map(|c| c / 3);
+    for (a, b) in edges() {
+        let length = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
+        // Far longer than the picture only if the polygon is mostly outside it.
+        let steps = length.ceil().clamp(1.0, 8192.0) as u32;
+        for i in 0..=steps {
+            let t = f64::from(i) / f64::from(steps);
+            let x = a[0] + (b[0] - a[0]) * t;
+            let y = a[1] + (b[1] - a[1]) * t;
+            blend(picture, x.floor() as i64, y.floor() as i64, dark, 255);
+        }
+    }
+}
+
+fn fill_polygon(
+    picture: &mut Picture,
+    min: [f64; 2],
+    max: [f64; 2],
+    polygon: &[[f32; 2]],
+    color: [u8; 3],
+    alpha: u16,
 ) {
     let scale = [
         f64::from(picture.width) / (max[0] - min[0]),
@@ -148,20 +215,8 @@ pub fn draw_footprint(
         for pair in crossings.as_chunks::<2>().0 {
             let [from, to] = pair.map(|x| x.round().clamp(0.0, f64::from(picture.width)) as i64);
             for x in from..to {
-                blend(picture, x, y, color, 220);
+                blend(picture, x, y, color, alpha);
             }
-        }
-    }
-    let dark = color.map(|c| c / 3);
-    for (a, b) in edges() {
-        let length = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
-        // Far longer than the picture only if the polygon is mostly outside it.
-        let steps = length.ceil().clamp(1.0, 8192.0) as u32;
-        for i in 0..=steps {
-            let t = f64::from(i) / f64::from(steps);
-            let x = a[0] + (b[0] - a[0]) * t;
-            let y = a[1] + (b[1] - a[1]) * t;
-            blend(picture, x.floor() as i64, y.floor() as i64, dark, 255);
         }
     }
 }

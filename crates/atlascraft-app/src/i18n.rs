@@ -80,6 +80,8 @@ mod tests {
             include_str!("view.rs"),
             include_str!("files.rs"),
             include_str!("asset_panel.rs"),
+            include_str!("brush_panel.rs"),
+            include_str!("nature.rs"),
         ]
         .into_iter()
         .flat_map(literals);
@@ -90,6 +92,43 @@ mod tests {
             .chain(["Walk", "Fly"])
             .chain(crate::asset_panel::CATEGORIES.map(|(_, name)| name))
             .chain([crate::view::PAINT_REFUSED, crate::view::OBJECT_REFUSED])
+            .chain([
+                "Density (per 100 m²)",
+                "Minimum spacing",
+                "Facing",
+                "Random rotation",
+                "Smallest scale",
+                "Largest scale",
+                "Alignment",
+                "Upright",
+                "Follow slope",
+                "Exclusions",
+                "Steepest slope",
+                "Not on water",
+                "Not on objects",
+                "Add asset",
+                "Add at least one asset.",
+                "Width",
+                "Depth",
+                "Level",
+                "Preset",
+                "Radius",
+                "Edit brush",
+                "Terrain",
+                "Vegetation",
+                "Water",
+                "Objects",
+                "Click points or drag a line downstream; Enter or double-click makes the river, Backspace takes a point back, Esc cancels",
+                "Click to fill the basin; [ and ] change the water level",
+                "Drag to paint; release to confirm, Esc to cancel",
+                "Lake area",
+                "Items to add",
+                "off the ground",
+                "in water",
+                "too steep",
+                "on objects",
+                "too close",
+            ])
             .chain([
                 "Turn with the wheel; click or Shift+R to confirm, Esc to cancel",
                 "Turn with the wheel; release to place, Esc to cancel",

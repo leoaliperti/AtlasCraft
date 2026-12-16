@@ -25,6 +25,7 @@ const GAP: f64 = 6.0;
 const DECK_DEPTH: f64 = 0.6;
 /// Elevated roads higher than this above ground are carried by a bridge.
 const BRIDGE_GAP: f64 = 1.5;
+const PATH_GAP: f64 = 0.3;
 const PILLAR_SPACING: f64 = 20.0;
 const PILLAR_HALF: f64 = 0.6;
 
@@ -48,7 +49,28 @@ pub struct RoadGeometry {
     pub profile: Profile,
     pub junctions: Vec<Junction>,
     pub roundabouts: Vec<RoundaboutLayout>,
+    /// Top surface of every bridge deck, as triangles.
+    pub decks: Vec<[[f64; 3]; 3]>,
+    pub pillars: Vec<Pillar>,
     pub warnings: Vec<Warning>,
+}
+
+/// A square bridge support.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pillar {
+    pub centre: Point,
+    /// Half the side of the square.
+    pub half: f64,
+    pub bottom: f64,
+    pub top: f64,
+}
+
+/// Whether water stands over the ground at a point.
+fn over_water(terrain: &dyn Terrain, p: Point) -> bool {
+    match (terrain.height(p.x, p.z), terrain.water(p.x, p.z)) {
+        (Some(ground), Some(water)) => water > ground,
+        _ => false,
+    }
 }
 
 /// One cross-section of a segment.
@@ -122,9 +144,15 @@ fn sections(
             let distance = cut_a + span * t;
             let (point, dir) = geom::frame_at(&line, distance);
             let height = profile.height(id, distance * profile_length / total.max(1e-9));
-            let bridge = terrain
-                .height(point.x, point.z)
-                .is_none_or(|g| elevated && height - g > BRIDGE_GAP);
+            // Footpaths are never filled under, so they need a deck much sooner.
+            let gap = match segment.kind.is_path() {
+                true => Some(PATH_GAP),
+                false => elevated.then_some(BRIDGE_GAP),
+            };
+            let bridge = over_water(terrain, point)
+                || terrain
+                    .height(point.x, point.z)
+                    .is_none_or(|g| gap.is_some_and(|gap| height - g > gap));
             Section {
                 point,
                 dir,
@@ -156,6 +184,8 @@ impl RoadGeometry {
         let low = |p: [f64; 3]| [p[0], p[1] - DECK_DEPTH, p[2]];
         for w in pairs.windows(2) {
             let ((l0, r0), (l1, r1)) = (w[0], w[1]);
+            self.decks.push([l0, r0, r1]);
+            self.decks.push([l0, r1, l1]);
             let m = Material::Concrete;
             self.meshes
                 .quad(m, [low(l0), low(r0), low(r1), low(l1)], [0.0, -1.0, 0.0]);
@@ -237,9 +267,11 @@ impl RoadGeometry {
             .map(|s| (s.at(-half - s.walk.0, 0.0), s.at(half + s.walk.1, 0.0)))
             .collect();
         for i in 1..s.len() {
-            if s[i - 1].bridge && s[i].bridge {
+            // A stretch with one end on a bridge gets both, so that the two always overlap.
+            if s[i - 1].bridge || s[i].bridge {
                 self.deck(&full[i - 1..=i]);
-            } else {
+            }
+            if !(s[i - 1].bridge && s[i].bridge) {
                 self.footprint_strip(&full[i - 1..=i], kind.is_path());
             }
         }
@@ -323,6 +355,7 @@ impl RoadGeometry {
         for t in triangles {
             self.meshes.surface(material, t);
             if bridge {
+                self.decks.push(t);
                 let low = t.map(|p| [p[0], p[1] - DECK_DEPTH, p[2]]);
                 self.meshes.quad(
                     Material::Concrete,
@@ -589,6 +622,12 @@ impl RoadGeometry {
         }
         for (p, ground, top) in found {
             let h = PILLAR_HALF;
+            self.pillars.push(Pillar {
+                centre: p,
+                half: h,
+                bottom: ground,
+                top,
+            });
             let corners =
                 [(-h, -h), (h, -h), (h, h), (-h, h)].map(|(x, z)| geom::pt(p.x + x, p.z + z));
             for k in 0..4 {
@@ -678,9 +717,10 @@ pub fn build(
             return false;
         };
         let height = out.profile.nodes.get(&id).copied().unwrap_or_default();
-        terrain
-            .height(node.position.x, node.position.z)
-            .is_none_or(|g| node.level > 0 && height - g > BRIDGE_GAP)
+        over_water(terrain, node.position)
+            || terrain
+                .height(node.position.x, node.position.z)
+                .is_none_or(|g| node.level > 0 && height - g > BRIDGE_GAP)
     };
     for j in junctions {
         let bridge = bridge_at(&out, j.node);

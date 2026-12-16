@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use atlascraft_core::asset::{Category, MAX_DESCRIPTION_BYTES, MAX_MODEL_BYTES};
 use atlascraft_core::preview::{self, Picture};
+use atlascraft_core::road_model::graph::{Elevation, NodeId, SegmentKind, Sidewalk};
 use atlascraft_core::scatter::builtin_presets;
 use atlascraft_core::{
     Asset, AssetError, CellSize, Changes, Command, CommandError, Document, Library, Mode, Placed,
@@ -264,6 +265,17 @@ struct ListAssetsArgs {
 }
 
 #[derive(Deserialize)]
+struct RoundaboutArgs {
+    node: Option<u32>,
+    position: Option<[f64; 2]>,
+    radius: Option<f64>,
+    opening: Option<f64>,
+    splitter_length: Option<f64>,
+    lanes: Option<u8>,
+    remove: Option<bool>,
+}
+
+#[derive(Deserialize)]
 struct ImportArgs {
     path: PathBuf,
 }
@@ -412,6 +424,11 @@ impl Call<'_> {
             | "brush_preset_delete"
             | "brush_paint"
             | "scatter_erase" => self.single(name, args),
+            "road_draw" => self.single(name, args),
+            "road_edit" => self.road_edit(args),
+            "road_list" => self.road_list(&parse(args)?),
+            "roundabout" => self.roundabout(parse(args)?),
+            "road_settings" => self.road_settings(args),
             "river_list" => Ok(Reply::Data(self.rivers())),
             "lake_list" => Ok(Reply::Data(self.lakes())),
             "brush_preset_list" => Ok(Reply::Data(self.presets())),
@@ -491,6 +508,8 @@ impl Call<'_> {
             "instances": self.map.document().instance_count(),
             "rivers": self.map.document().rivers().count(),
             "lakes": self.map.document().lakes().count(),
+            "road_segments": self.map.document().road_network().segments().count(),
+            "road_warnings": self.map.document().road_warnings().len(),
             "dry_lakes": self.dry_lakes(),
         })
     }
@@ -665,6 +684,9 @@ impl Call<'_> {
                     total.water |= changes.water;
                     total.instances |= changes.instances;
                     total.presets |= changes.presets;
+                    total.roads |= changes.roads;
+                    total.new_segments.extend(changes.new_segments);
+                    total.new_nodes.extend(changes.new_nodes);
                     painted.extend(changes.painted);
                 }
                 Err(source) => {
@@ -675,6 +697,12 @@ impl Call<'_> {
         }
         self.map.execute(&Command::EndGroup)?;
         let mut reply = self.changed(&total);
+        if let Reply::Data(data) = &mut reply
+            && total.roads
+        {
+            data["new_segments"] = json!(total.new_segments);
+            data["new_nodes"] = json!(total.new_nodes);
+        }
         if !placed.is_empty()
             && let Reply::Data(data) = &mut reply
         {
@@ -701,8 +729,180 @@ impl Call<'_> {
             "water_changed": changes.water,
             "instances_changed": changes.instances,
             "presets_changed": changes.presets,
+            "roads_changed": changes.roads,
+            "road_warnings": self.warnings(),
             "map": self.summary(),
         }))
+    }
+
+    fn warnings(&self) -> Value {
+        let all = self.map.document().road_warnings();
+        json!(all.iter().take(MAX_WARNINGS).collect::<Vec<_>>())
+    }
+
+    fn road_edit(&mut self, args: &Value) -> Result<Reply, ToolError> {
+        let mut fields: Map<String, Value> = parse(args)?;
+        let action = fields.remove("action");
+        let action = action
+            .as_ref()
+            .and_then(Value::as_str)
+            .filter(|a| tools::ROAD_EDITS.contains(a))
+            .ok_or(ToolError::Invalid("unknown road_edit action"))?;
+        self.single(&format!("road_{action}"), &Value::Object(fields))
+    }
+
+    fn road_settings(&mut self, args: &Value) -> Result<Reply, ToolError> {
+        let fields: Map<String, Value> = parse(args)?;
+        if fields.values().all(Value::is_null) {
+            return Ok(Reply::Data(self.settings()));
+        }
+        self.single("road_settings", args)
+    }
+
+    fn settings(&self) -> Value {
+        let network = self.map.document().road_network();
+        json!({
+            "max_slope_percent": network.max_slope().map_or(0.0, |s| s * 100.0),
+            "default_sidewalk": network.default_sidewalk(),
+            "traffic": network.traffic(),
+        })
+    }
+
+    fn roundabout(&mut self, args: RoundaboutArgs) -> Result<Reply, ToolError> {
+        let node = match (args.node, args.position) {
+            (Some(node), None) => node,
+            (None, Some([x, z])) => {
+                let network = self.map.document().road_network();
+                network
+                    .nodes()
+                    .filter(|(id, node)| network.arms(*id).len() > 2 || node.roundabout.is_some())
+                    .map(|(id, node)| (id, (node.position.x - x).hypot(node.position.z - z)))
+                    .filter(|(_, distance)| *distance <= 15.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(id, _)| id.0)
+                    .ok_or(ToolError::Invalid(
+                        "there is no junction within 15 m of position",
+                    ))?
+            }
+            _ => return Err(ToolError::Invalid("give node or position")),
+        };
+        let command = match (args.remove == Some(true), args.radius) {
+            (true, _) => Command::RoadRoundaboutRemove { node },
+            (false, radius) => {
+                let network = self.map.document().road_network();
+                let old = network.node(NodeId(node)).ok().and_then(|n| n.roundabout);
+                Command::RoadRoundabout {
+                    node,
+                    radius: radius
+                        .or(old.map(|r| r.radius))
+                        .ok_or(ToolError::Invalid("a new roundabout needs a radius"))?,
+                    opening: args.opening,
+                    splitter_length: args.splitter_length,
+                    lanes: args.lanes,
+                }
+            }
+        };
+        let mut reply =
+            self.grouped(std::slice::from_ref(&command))
+                .map_err(|error| match error {
+                    ToolError::Batch { source, .. } => ToolError::Command(source),
+                    other => other,
+                })?;
+        if let Reply::Data(data) = &mut reply {
+            data["node"] = json!(node);
+        }
+        Ok(reply)
+    }
+
+    fn road_list(&self, args: &AreaArgs) -> Result<Reply, ToolError> {
+        let within = match (args.min_x, args.min_z, args.max_x, args.max_z) {
+            (Some(x0), Some(z0), Some(x1), Some(z1)) => Some(([x0, z0], [x1, z1])),
+            (None, None, None, None) => None,
+            _ => return Err(ToolError::Invalid("give all four edges or none")),
+        };
+        let document = self.map.document();
+        let network = document.road_network();
+        let profile = &document.road_geometry().profile;
+        let inside = |id: NodeId| {
+            network.node(id).is_ok_and(|n| {
+                within.is_none_or(|(min, max)| {
+                    let p = [n.position.x, n.position.z];
+                    (0..2).all(|i| (min[i]..=max[i]).contains(&p[i]))
+                })
+            })
+        };
+        let metres = |v: f64| (v * 100.0).round() / 100.0;
+        let walk = |sidewalk: Sidewalk| match sidewalk {
+            Sidewalk::Off => json!("off"),
+            Sidewalk::Default => json!("default"),
+            Sidewalk::Width(width) => json!(width),
+        };
+        let mut nodes = network.nodes().filter(|(id, _)| inside(*id));
+        let listed: Vec<Value> = nodes
+            .by_ref()
+            .take(MAX_LISTED)
+            .map(|(id, node)| {
+                json!({
+                    "id": id.0,
+                    "position": [metres(node.position.x), metres(node.position.z)],
+                    "height": profile.nodes.get(&id).copied().map(metres),
+                    "level": node.level,
+                    "elevation": match node.elevation {
+                        Elevation::Auto => json!("auto"),
+                        Elevation::Fixed(height) => json!(height),
+                    },
+                    "corner": node.corner,
+                    "sidewalk_left": walk(node.sidewalk_left),
+                    "sidewalk_right": walk(node.sidewalk_right),
+                    "roundabout": node.roundabout,
+                    "segments": network.arms(id).iter().map(|s| s.0).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let mut segments = network
+            .segments()
+            .filter(|(_, s)| inside(s.a) || inside(s.b));
+        let lines: Vec<Value> = segments
+            .by_ref()
+            .take(MAX_LISTED)
+            .map(|(id, segment)| {
+                let points = profile.segments.get(&id).map_or(&[][..], Vec::as_slice);
+                let grade = points
+                    .windows(2)
+                    .filter_map(|w| match w {
+                        [a, b] if b.distance - a.distance > 0.1 => {
+                            Some((b.height - a.height).abs() / (b.distance - a.distance))
+                        }
+                        _ => None,
+                    })
+                    .fold(0.0, f64::max);
+                let mut data = json!({
+                    "id": id.0,
+                    "a": segment.a.0,
+                    "b": segment.b.0,
+                    "level": segment.level,
+                    "length": points.last().map(|p| metres(p.distance)),
+                    "height_a": points.first().map(|p| metres(p.height)),
+                    "height_b": points.last().map(|p| metres(p.height)),
+                    "max_grade_percent": metres(grade * 100.0),
+                });
+                match segment.kind {
+                    SegmentKind::Road { forward, backward } => {
+                        data["forward"] = json!(forward);
+                        data["backward"] = json!(backward);
+                    }
+                    SegmentKind::Path { width } => data["path_width"] = json!(width),
+                }
+                data
+            })
+            .collect();
+        Ok(Reply::Data(json!({
+            "nodes": listed,
+            "segments": lines,
+            "not_listed": {"nodes": nodes.count(), "segments": segments.count()},
+            "settings": self.settings(),
+            "warnings": self.warnings(),
+        })))
     }
 
     /// One object command as one undo step.
@@ -845,6 +1045,7 @@ impl Call<'_> {
         let [width, height] = pixels.map(|p| p as u32);
         let water = Some(document.water());
         let mut picture = preview::top_down(terrain, min, max, width, height, water);
+        preview::draw_roads(&mut picture, min, max, document);
         // At least a pixel and a half wide, so that small instances do not vanish.
         let dot = (0.75 * (max[0] - min[0]) / f64::from(width.max(1))) as f32;
         for instance in document.instances() {
@@ -886,8 +1087,10 @@ impl Call<'_> {
     }
 }
 
-/// Most objects in one answer of `object_list`.
+/// Most objects, road nodes or road segments in one answer.
 const MAX_LISTED: usize = 500;
+/// Most road warnings in one answer.
+const MAX_WARNINGS: usize = 20;
 
 /// Centimetres are as precise as projects store heights.
 fn round(height: f32) -> f64 {

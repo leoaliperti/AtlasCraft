@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use atlascraft_roads::graph::{Network, Node, Segment};
+
 use crate::object::Object;
 use crate::scatter::{Preset, Stored};
 use crate::terrain::{CHUNK_LEN, Chunk, ChunkKey};
@@ -20,6 +22,8 @@ pub(crate) struct Step {
     pub(crate) lakes: BTreeMap<u64, Option<Arc<Lake>>>,
     pub(crate) presets: BTreeMap<String, Option<Arc<Preset>>>,
     pub(crate) scatter: BTreeMap<(i32, i32), Option<Arc<Vec<Stored>>>>,
+    /// The whole road network as it was, if it changed.
+    pub(crate) roads: Option<Arc<Network>>,
 }
 
 impl Step {
@@ -30,6 +34,7 @@ impl Step {
             && self.lakes.is_empty()
             && self.presets.is_empty()
             && self.scatter.is_empty()
+            && self.roads.is_none()
     }
 }
 
@@ -55,12 +60,21 @@ fn bytes(step: &Step) -> usize {
         .flatten()
         .map(|list| list.len() * size_of::<Stored>())
         .sum();
+    let roads: usize = step
+        .roads
+        .iter()
+        .map(|network| {
+            network.nodes().count() * size_of::<Node>()
+                + network.segments().count() * size_of::<Segment>()
+        })
+        .sum();
     // Assets are shared with the map and the library.
     chunks
         + step.objects.len() * size_of::<(u64, Object)>()
         + rivers
         + water
         + scatter
+        + roads
         + step.presets.len() * size_of::<(String, Preset)>()
 }
 
@@ -98,6 +112,7 @@ impl History {
         match &mut self.group {
             // The group keeps the oldest version of each chunk and object.
             Some(group) => {
+                group.roads = group.roads.take().or(before.roads);
                 for (key, chunk) in before.chunks {
                     group.chunks.entry(key).or_insert(chunk);
                 }

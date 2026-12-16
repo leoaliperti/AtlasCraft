@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use atlascraft_core::{Asset, Placed};
+use atlascraft_core::{Asset, Placed, Scattered};
 use glam::{Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt as _;
 
@@ -33,6 +33,18 @@ pub enum Look {
     Selected,
     /// See-through, for something not placed yet.
     Ghost,
+}
+
+/// A painted instance that is only being previewed; its tilt is left out.
+pub fn scattered(instance: &Scattered<'_>, into: &mut Vec<Instance>) {
+    let [x, z] = instance.position;
+    into.push(Instance {
+        asset: Arc::clone(&instance.kind.asset),
+        position: Vec3::new(x as f32, instance.y, z as f32),
+        yaw: instance.yaw.to_radians() as f32,
+        scale: Vec3::splat(instance.scale),
+        tint: GHOST,
+    });
 }
 
 /// Adds the model of an object and, where the ground falls away under it, its foundation.
@@ -67,10 +79,10 @@ pub fn instances(placed: &Placed, look: Look, into: &mut Vec<Instance>) {
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct ModelVertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    color: [f32; 3],
+pub(crate) struct ModelVertex {
+    pub(crate) position: [f32; 3],
+    pub(crate) normal: [f32; 3],
+    pub(crate) color: [f32; 3],
 }
 
 #[repr(C)]
@@ -83,17 +95,17 @@ struct InstanceData {
     tint: [f32; 4],
 }
 
-struct Model {
+pub(crate) struct Model {
     /// Held so that no other asset can take its address, which is the key of the mesh.
     _asset: Arc<Asset>,
-    vertices: wgpu::Buffer,
-    count: u32,
-    min: Vec3,
-    max: Vec3,
+    pub(crate) vertices: wgpu::Buffer,
+    pub(crate) count: u32,
+    pub(crate) min: Vec3,
+    pub(crate) max: Vec3,
 }
 
 impl Model {
-    fn new(device: &wgpu::Device, asset: &Arc<Asset>) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, asset: &Arc<Asset>) -> Self {
         let mut vertices = Vec::with_capacity(asset.triangles().len() * 3);
         let (mut min, mut max) = (Vec3::MAX, Vec3::MIN);
         for triangle in asset.triangles() {
@@ -109,12 +121,23 @@ impl Model {
                 });
             }
         }
+        Self::from_vertices(device, asset, &vertices, min, max)
+    }
+
+    /// A mesh of an asset with the box around it.
+    pub(crate) fn from_vertices(
+        device: &wgpu::Device,
+        asset: &Arc<Asset>,
+        vertices: &[ModelVertex],
+        min: Vec3,
+        max: Vec3,
+    ) -> Self {
         Self {
             _asset: Arc::clone(asset),
             count: vertices.len() as u32,
             vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("model vertices"),
-                contents: bytemuck::cast_slice(&vertices),
+                contents: bytemuck::cast_slice(vertices),
                 usage: wgpu::BufferUsages::VERTEX,
             }),
             min,

@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+atlascraft-roads.workspace = true
 craft-atomic.workspace = true
 craft-mesh.workspace = true
 craft-zip.workspace = true

@@ -52,7 +52,10 @@ enum Action {
     /// [{"type":"stroke","mode":"raise","radius":8,"hardness":0.5,"shape":"circle",
     /// "strength":1,"points":[[0,0],[20,5]]}]. Command types: stroke, object_place, object_move,
     /// object_rotate, object_delete, river_add, river_delete, lake_add, lake_delete,
-    /// brush_preset_create, brush_preset_delete, brush_paint, scatter_erase, begin_group,
+    /// brush_preset_create, brush_preset_delete, brush_paint, scatter_erase, road_draw,
+    /// road_insert_node, road_move_node, road_delete_node, road_delete_segment,
+    /// road_set_segment, road_set_node, road_roundabout, road_roundabout_remove, road_settings,
+    /// begin_group,
     /// end_group, rollback_group, undo, redo. Nothing is saved unless every command succeeds.
     Run(RunArgs),
     /// Export a project for a game engine.

@@ -129,6 +129,22 @@ fn grid_fragment(in: Ground) -> @location(0) vec4<f32> {
     return vec4<f32>(color, max(grid, outline));
 }
 
+@vertex
+fn water_vertex(@location(0) position: vec3<f32>) -> Ground {
+    return Ground(frame.view_projection * vec4<f32>(position, 1.0), position);
+}
+
+// Rivers and lakes: clearer than the sea, so that their beds show.
+@fragment
+fn water_fragment(in: Ground) -> @location(0) vec4<f32> {
+    let view = normalize(frame.eye.xyz - in.world);
+    let glance = pow(1.0 - clamp(view.y, 0.0, 1.0), 3.0);
+    let water = mix(vec3<f32>(0.10, 0.42, 0.62), vec3<f32>(0.48, 0.66, 0.78), glance);
+    let outline = brush_line(in.world.xz);
+    let color = mix(water, BRUSH_COLOR, outline);
+    return vec4<f32>(color, max(mix(0.68, 0.92, glance), outline));
+}
+
 struct Model {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
@@ -152,6 +168,29 @@ fn object_vertex(
     // A stretched surface keeps its normal at right angles by dividing by the stretch.
     let facing = turn(normal / scale.xyz, place.w, scale.w);
     return Model(frame.view_projection * vec4<f32>(world, 1.0), facing, world, color, tint);
+}
+
+@vertex
+fn scatter_vertex(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    // xyz: position. w: yaw.
+    @location(3) place: vec4<f32>,
+    // xyz: where the model's up points. w: scale.
+    @location(4) up: vec4<f32>,
+) -> Model {
+    let sine = sin(place.w);
+    let cosine = cos(place.w);
+    let world = tilt(turn(position * up.w, sine, cosine), up.xyz) + place.xyz;
+    let facing = tilt(turn(normal, sine, cosine), up.xyz);
+    return Model(frame.view_projection * vec4<f32>(world, 1.0), facing, world, color, vec4<f32>(0.0));
+}
+
+// The smallest rotation that takes +Y to `up`, which never points downwards.
+fn tilt(v: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
+    let axis = vec3<f32>(up.z, 0.0, -up.x);
+    return v * up.y + cross(axis, v) + axis * (dot(axis, v) / (1.0 + up.y));
 }
 
 fn turn(v: vec3<f32>, sine: f32, cosine: f32) -> vec3<f32> {

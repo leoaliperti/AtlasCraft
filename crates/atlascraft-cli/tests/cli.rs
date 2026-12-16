@@ -318,6 +318,67 @@ mod tests {
     }
 
     #[test]
+    fn an_agent_builds_a_road_network_through_the_tools() {
+        let base = folders("roads");
+        let arms = [[80, 0], [-80, 0], [0, 80], [0, -80]];
+        let mut calls = vec![(
+            "brush_stroke",
+            json!({"mode": "flatten", "radius": 120, "hardness": 1, "shape": "square", "height": 5, "points": [[0, 0]]}),
+        )];
+        for arm in arms {
+            calls.push((
+                "road_draw",
+                json!({"points": [[0, 0], arm], "sidewalk_left": "default", "sidewalk_right": 2.5}),
+            ));
+        }
+        calls.extend([
+            ("roundabout", json!({"position": [2, 2], "radius": 16})),
+            (
+                "road_settings",
+                json!({"max_slope_percent": 8, "traffic": "left"}),
+            ),
+            (
+                "road_edit",
+                json!({"action": "insert_node", "segment": 0, "point": [50, 0]}),
+            ),
+            (
+                "road_edit",
+                json!({"action": "set_node", "node": 1, "elevation": 5}),
+            ),
+            (
+                "road_edit",
+                json!({"action": "set_node", "node": 5, "elevation": 30}),
+            ),
+            (
+                "road_edit",
+                json!({"action": "move_node", "node": 99, "position": [0, 0]}),
+            ),
+            ("road_list", json!({})),
+            ("render_top", json!({"size": 128})),
+            ("render_view", json!({"width": 96, "height": 64})),
+            ("map_save", json!({"path": "roads.atlas"})),
+            ("map_open", json!({"path": "roads.atlas"})),
+            ("road_settings", json!({})),
+        ]);
+        let results = mcp(&base, &calls);
+        for ((name, arguments), result) in calls.iter().zip(&results) {
+            let unknown_node = arguments["node"] == 99;
+            assert_eq!(failed(result), unknown_node, "{name}: {result}");
+        }
+        let at = |name: &str| {
+            let index = calls.iter().rposition(|c| c.0 == name).unwrap();
+            data(&results[index])
+        };
+        let list = at("road_list");
+        let nodes = list["nodes"].as_array().unwrap();
+        assert!(nodes.iter().any(|n| n["roundabout"]["radius"] == 16.0));
+        assert_eq!(list["segments"].as_array().unwrap().len(), 5);
+        // The fixed height is too high to reach at 8 percent: said, not hidden.
+        assert!(!list["warnings"].as_array().unwrap().is_empty());
+        assert_eq!(at("road_settings")["traffic"], "left");
+    }
+
+    #[test]
     fn an_agent_adds_water_and_paints_a_forest_through_the_tools() {
         let base = folders("nature");
         let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/library");

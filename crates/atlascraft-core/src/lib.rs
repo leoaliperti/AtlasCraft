@@ -14,15 +14,19 @@ mod pick;
 pub mod preview;
 mod project;
 pub mod query;
+pub mod roads;
 pub mod scatter;
 pub mod terrain;
 pub mod water;
 
 pub use asset::{Asset, AssetError, Library};
+/// The road model and geometry, for renderers and exporters.
+pub use atlascraft_roads as road_model;
 pub use command::{Command, CommandError, MAX_POINTS, Mode, RADIUS_RANGE, Shape, Stroke};
 pub use document::{CellSize, Changes, Document, Preview, Settings};
 pub use object::{Foundation, MAX_OBJECTS, Object, Placed, Solid, to_world};
 pub use project::ProjectError;
+pub use roads::{RoadDraw, RoadWarning};
 pub use scatter::{Kind, PaintReport, Preset, Scattered};
 pub use terrain::{Chunk, ChunkKey, Terrain};
 pub use water::{Lake, River};

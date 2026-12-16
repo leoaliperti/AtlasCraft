@@ -412,6 +412,7 @@ dependencies = [
 name = "atlascraft-core"
 version = "0.1.0"
 dependencies = [
+ "atlascraft-roads",
  "craft-atomic",
  "craft-mesh",
  "craft-zip",
@@ -440,6 +441,7 @@ version = "0.1.0"
 dependencies = [
  "atlascraft-core",
  "glam",
+ "serde_json",
 ]
 
 [[package]]

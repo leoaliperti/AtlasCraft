@@ -3,6 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use atlascraft_roads::graph::Network;
+use atlascraft_roads::mesh::Meshes;
+use atlascraft_roads::scene::RoadGeometry;
 use serde::{Deserialize, Serialize};
 
 use crate::asset::{Asset, Category, Library, MAX_ASSETS};
@@ -10,6 +13,7 @@ use crate::brush::{self, Tail};
 use crate::command::{Command, CommandError, Stroke, within};
 use crate::history::{DEFAULT_BUDGET, History, Step};
 use crate::object::{self, Layer, MAX_COVERED_SAMPLES, MAX_OBJECTS, Object, Placed, Site, Solid};
+use crate::roads::{self, RoadWarning};
 use crate::scatter::{self, Cells, Kind, PaintReport, Preset};
 use crate::terrain::{CHUNK_LEN, CHUNK_SAMPLES, Chunk, ChunkKey, MAX_COORDINATE, Terrain};
 use crate::water::{self, Bed, Fill, Lake, River};
@@ -72,10 +76,21 @@ pub struct Changes {
     pub water: bool,
     /// Painted instances were added or removed.
     pub instances: bool,
+    /// Squares of [`scatter::SQUARE_SIZE`] metres whose instances may show differently, besides
+    /// those over changed chunks: instances were added or removed, or an object came or went.
+    pub squares: BTreeSet<(i32, i32)>,
     /// Brush presets were saved or deleted.
     pub presets: bool,
     /// What a paint command did; on its own it is no change.
     pub painted: Option<PaintReport>,
+    /// The road network or its geometry changed.
+    pub roads: bool,
+    /// Chunks whose road meshes changed, see [`Document::road_chunk_mesh`].
+    pub road_chunks: BTreeSet<ChunkKey>,
+    /// Road segments the command made.
+    pub new_segments: Vec<u32>,
+    /// Road nodes the command made.
+    pub new_nodes: Vec<u32>,
 }
 
 impl Changes {
@@ -86,6 +101,7 @@ impl Changes {
             && !self.water
             && !self.instances
             && !self.presets
+            && !self.roads
     }
 
     /// Notes the difference between two versions of a chunk. Returns false if they are equal.
@@ -143,6 +159,10 @@ pub struct Preview {
     pub changes: Changes,
     /// The object as it would stand; `None` if it would be gone.
     pub object: Option<Placed>,
+    /// For a road command, the meshes of the whole network as it would be.
+    pub road_meshes: Option<Meshes>,
+    /// For a road command, what would not be as asked.
+    pub road_warnings: Vec<RoadWarning>,
 }
 
 /// A map and its editing state. Only [`Document::execute`] changes it.
@@ -153,7 +173,16 @@ pub struct Document {
     base: Terrain,
     /// The painted ground with the river beds cut into it.
     carved: Terrain,
-    /// `carved` with the objects' layers over it. Both share untouched chunks with `base`.
+    /// `carved` with the road earthworks.
+    graded: Terrain,
+    /// The road bed per chunk, which objects leave alone.
+    road_bed: BTreeMap<ChunkKey, roads::Bed>,
+    network: Arc<Network>,
+    /// Derived from `network`, `carved` and `water`.
+    roads: Arc<roads::Layer>,
+    /// The layer built to check the road command being applied, kept to not build it twice.
+    prepared: Option<Arc<roads::Layer>>,
+    /// `graded` with the objects' layers over it. All share untouched chunks with `base`.
     effective: Terrain,
     /// Height of river and lake water per sample, derived.
     water: Terrain,
@@ -168,7 +197,7 @@ pub struct Document {
     counts: Vec<usize>,
     scatter: Cells,
     objects: BTreeMap<u64, Arc<Object>>,
-    /// Derived from `carved` and `objects`.
+    /// Derived from `graded` and `objects`.
     sites: BTreeMap<u64, Site>,
     next_id: u64,
     library: Arc<Library>,
@@ -193,6 +222,11 @@ impl Document {
         Self {
             settings,
             carved: terrain.clone(),
+            graded: terrain.clone(),
+            road_bed: BTreeMap::new(),
+            network: Arc::default(),
+            roads: Arc::default(),
+            prepared: None,
             effective: terrain.clone(),
             water: Terrain::new(settings.cell_size.into()),
             base: terrain,
@@ -248,6 +282,10 @@ impl Document {
         document.counts = vec![0; parts.kinds.len()];
         document.kinds = parts.kinds.into_iter().map(Arc::new).collect();
         document.next_id = parts.next_id;
+        step.roads = Some(Arc::new(parts.roads));
+        // A network that cannot be built must not load as a map without roads.
+        let network = step.roads.as_deref()?;
+        roads::build(network, &document.base, &document.water).ok()?;
         document.swap(step);
         Some(document)
     }
@@ -276,6 +314,62 @@ impl Document {
     /// The water surface as quads, for drawing and export.
     pub fn water_quads(&self) -> Vec<water::Quad> {
         water::quads(&self.water, &self.effective)
+    }
+
+    /// The quads of [`Document::water_quads`] that belong to one chunk.
+    pub fn chunk_water_quads(&self, key: ChunkKey) -> Vec<water::Quad> {
+        let mut quads = Vec::new();
+        water::chunk_quads(&self.water, &self.effective, key, &mut quads);
+        quads
+    }
+
+    /// The ids of the rivers and of the lakes that a round brush moved along `points` touches.
+    pub fn water_near(&self, points: &[[f64; 2]], radius: f64) -> (Vec<u64>, Vec<u64>) {
+        let segments: Vec<_> = scatter::segments(points).collect();
+        let near = |p: [f64; 2], reach: f64| {
+            segments
+                .iter()
+                .any(|&(a, b)| water::to_segment(p, a, b).0 <= reach)
+        };
+        let rivers = self.rivers().filter(|river| {
+            let reach = radius + river.width / 2.0;
+            // Both ways round, so that a brush between two far points of the river counts.
+            let along = river.points.windows(2).any(|w| match w {
+                &[a, b] => points
+                    .iter()
+                    .any(|&p| water::to_segment(p, a, b).0 <= reach),
+                _ => false,
+            });
+            along || river.points.iter().any(|&p| near(p, reach))
+        });
+        let cell = f64::from(self.base.cell_size());
+        let lakes = self.lakes.keys().filter(|id| {
+            let Some(fill) = self.fills.get(id) else {
+                return false;
+            };
+            segments.iter().any(|&(a, b)| {
+                let range = |axis: usize| {
+                    let (low, high) = (a[axis].min(b[axis]), a[axis].max(b[axis]));
+                    ((low - radius) / cell).ceil() as i32..=((high + radius) / cell).floor() as i32
+                };
+                range(1).any(|iz| {
+                    range(0).any(|ix| {
+                        let (key, index) = crate::terrain::locate(ix, iz);
+                        let wet = fill.water.get(&key).is_some_and(|c| c.get(index).is_some());
+                        let at = [f64::from(ix) * cell, f64::from(iz) * cell];
+                        // The water layer reaches one sample into the shore; only what shows
+                        // counts.
+                        wet && water::to_segment(at, a, b).0 <= radius
+                            && self
+                                .water
+                                .sample(ix, iz)
+                                .zip(self.effective.sample(ix, iz))
+                                .is_some_and(|(level, ground)| level > ground)
+                    })
+                })
+            })
+        });
+        (rivers.map(|r| r.id).collect(), lakes.copied().collect())
     }
 
     /// The rivers in the order of their ids.
@@ -354,6 +448,7 @@ impl Document {
             object::solids(&placed, &mut solids);
         }
         self.instance_solids(&mut solids);
+        roads::solids(&self.roads.geometry, &mut solids);
         solids
     }
 
@@ -372,10 +467,57 @@ impl Document {
             .or_else(|| self.library.get(id))
     }
 
+    /// The road graph. Change it with the road commands.
+    pub fn road_network(&self) -> &Network {
+        &self.network
+    }
+
+    /// Heights, meshes and junction layouts derived from the road graph.
+    pub fn road_geometry(&self) -> &RoadGeometry {
+        &self.roads.geometry
+    }
+
+    /// What about the roads is not as asked, such as a slope over the limit.
+    pub fn road_warnings(&self) -> &[RoadWarning] {
+        &self.roads.warnings
+    }
+
+    /// The road meshes, split by the chunk each triangle's centre lies in.
+    pub fn road_chunks(&self) -> impl Iterator<Item = (ChunkKey, &Meshes)> {
+        self.roads
+            .meshes
+            .iter()
+            .map(|(&key, meshes)| (key, &**meshes))
+    }
+
+    /// The road meshes of one chunk, if it has any.
+    pub fn road_chunk_mesh(&self, key: ChunkKey) -> Option<&Meshes> {
+        self.roads.meshes.get(&key).map(|meshes| &**meshes)
+    }
+
+    /// Whether a road surface comes within `margin` metres of a position, bridges included.
+    pub fn on_road(&self, position: [f64; 2], margin: f64) -> bool {
+        self.roads.surface.near(position, margin)
+    }
+
     /// Applies one command and reports what changed. On an error nothing changes.
     pub fn execute(&mut self, command: &Command) -> Result<Changes, CommandError> {
         let changes = match command {
             Command::Stroke(stroke) => return self.stroke(stroke),
+            road if roads::is_road(road) => {
+                let (network, created) = roads::edit(&self.network, road)?;
+                // Refused before anything changes if it cannot be built.
+                let layer = roads::build(&network, &self.carved, &self.water)?;
+                self.prepared = Some(Arc::new(layer));
+                let step = Step {
+                    roads: Some(Arc::new(network)),
+                    ..Step::default()
+                };
+                let mut changes = self.commit(step);
+                changes.new_segments = created.segments;
+                changes.new_nodes = created.nodes;
+                changes
+            }
             Command::ObjectPlace { .. }
             | Command::ObjectMove { .. }
             | Command::ObjectRotate { .. }
@@ -430,16 +572,58 @@ impl Document {
                 self.history.push_undo(inverse);
                 changes
             }
+            // Handled by the guard above.
+            _ => return Err(CommandError::OutOfRange("command")),
         };
         self.tail = None;
         Ok(changes)
     }
 
-    /// What an object command would do, for the ghost shown while dragging. Refuses what
-    /// [`Document::execute`] would refuse, and any other kind of command.
+    /// What a road command would do, for the line being drawn.
+    fn preview_roads(&self, command: &Command) -> Result<Preview, CommandError> {
+        let (network, created) = roads::edit(&self.network, command)?;
+        let layer = roads::build(&network, &self.carved, &self.water)?;
+        let layers: Vec<&Layer> = self
+            .sites
+            .values()
+            .filter_map(|s| s.layer.as_ref())
+            .collect();
+        let mut terrain = self.effective.clone();
+        let mut changes = Changes {
+            roads: true,
+            new_segments: created.segments,
+            new_nodes: created.nodes,
+            ..Changes::default()
+        };
+        for key in roads::changed_chunks(&self.roads, &layer) {
+            let (graded, bed) = roads::grade(&layer, &self.carved, &self.water, key);
+            let mut ground = self.graded.clone();
+            ground.replace(key, graded);
+            let chunk = object::compose(&ground, key, &layers, bed.as_deref().map(Vec::as_slice));
+            let old = self.effective.chunk(key).map(|c| &**c);
+            if changes.compare(key, old, chunk.as_deref()) {
+                terrain.replace(key, chunk);
+            }
+        }
+        let mut meshes = Meshes::default();
+        meshes.0.clone_from(&layer.geometry.meshes.0);
+        Ok(Preview {
+            terrain,
+            changes,
+            object: None,
+            road_meshes: Some(meshes),
+            road_warnings: layer.warnings,
+        })
+    }
+
+    /// What an object or road command would do, for the ghost shown while dragging or drawing.
+    /// Refuses what [`Document::execute`] would refuse, and any other kind of command.
     pub fn preview(&self, command: &Command) -> Result<Preview, CommandError> {
+        if roads::is_road(command) {
+            return self.preview_roads(command);
+        }
         let (id, object) = self.plan(command)?;
-        let site = object.as_ref().map(|o| object::site(&self.carved, o));
+        let site = object.as_ref().map(|o| object::site(&self.graded, o));
         let mut dirty = BTreeSet::new();
         for layer in [self.sites.get(&id), site.as_ref()]
             .into_iter()
@@ -462,7 +646,8 @@ impl Document {
         let mut terrain = self.effective.clone();
         let mut changes = Changes::default();
         for key in dirty {
-            let chunk = object::compose(&self.carved, key, &layers);
+            let bed = self.road_bed.get(&key).map(|b| b.as_slice());
+            let chunk = object::compose(&self.graded, key, &layers, bed);
             let old = self.effective.chunk(key).map(|c| &**c);
             if changes.compare(key, old, chunk.as_deref()) {
                 terrain.replace(key, chunk);
@@ -476,6 +661,8 @@ impl Document {
             terrain,
             changes,
             object,
+            road_meshes: None,
+            road_warnings: Vec::new(),
         })
     }
 
@@ -679,6 +866,7 @@ impl Document {
             }
             replaced.scatter.insert(key, old);
             changes.instances = true;
+            changes.squares.insert(key);
         }
 
         // River beds come first: they decide the ground that lakes and objects stand on.
@@ -720,6 +908,7 @@ impl Document {
                 wet.extend(bed.chunks.keys().copied());
             }
         }
+        self.prepared = None;
         // Chunks whose ground under the objects changed.
         let mut ground = BTreeSet::new();
         for &key in &carve {
@@ -764,6 +953,8 @@ impl Document {
                 wet.extend(fill.water.keys().copied());
             }
         }
+        // Chunks whose water changed.
+        let mut watered = BTreeSet::new();
         for key in wet {
             let bodies = self
                 .beds
@@ -774,6 +965,7 @@ impl Document {
             let old = self.water.chunk(key).cloned();
             if differing(old.as_deref(), chunk.as_deref()).is_some() {
                 self.water.replace(key, chunk);
+                watered.insert(key);
                 changes.water = true;
                 // Water is drawn with the chunk it belongs to and reaches into the one before.
                 for dz in -1..=0 {
@@ -784,9 +976,68 @@ impl Document {
             }
         }
 
+        // Roads follow the ground with the rivers, and their earthworks go on top of it.
+        let network = step.roads.filter(|network| **network != *self.network);
+        let rebuild = network.is_some()
+            || ground
+                .iter()
+                .chain(&watered)
+                .any(|key| self.roads.reads.contains(key));
+        if let Some(network) = network {
+            replaced.roads = Some(std::mem::replace(&mut self.network, network));
+            changes.roads = true;
+        }
+        let mut regrade: BTreeSet<ChunkKey> = ground.union(&watered).copied().collect();
+        regrade.extend(painted.iter().copied());
+        if rebuild {
+            // Edits are checked by building first, and loading builds too.
+            let layer = self.prepared.take().unwrap_or_else(|| {
+                let built = roads::build(&self.network, &self.carved, &self.water);
+                Arc::new(built.unwrap_or_else(|error| roads::Layer {
+                    warnings: vec![RoadWarning {
+                        message: format!("the roads cannot be built: {error}"),
+                        segment: None,
+                        node: None,
+                        position: [0.0; 2],
+                    }],
+                    ..roads::Layer::default()
+                }))
+            });
+            let old = std::mem::replace(&mut self.roads, layer);
+            regrade.extend(roads::changed_chunks(&old, &self.roads));
+            for key in old.meshes.keys().chain(self.roads.meshes.keys()) {
+                if old.meshes.get(key) != self.roads.meshes.get(key) {
+                    changes.road_chunks.insert(*key);
+                }
+            }
+            if !changes.road_chunks.is_empty() {
+                changes.roads = true;
+                // Painted instances give way to roads.
+                changes.instances |= !self.scatter.is_empty();
+            }
+        }
+        // Chunks whose ground under the objects changed.
+        let mut ground = BTreeSet::new();
+        let mut bedded = BTreeSet::new();
+        for key in regrade {
+            let (chunk, bed) = roads::grade(&self.roads, &self.carved, &self.water, key);
+            if differing(self.graded.chunk(key).map(|c| &**c), chunk.as_deref()).is_some() {
+                ground.insert(key);
+            }
+            self.graded.replace(key, chunk);
+            let old = match bed {
+                Some(bed) => self.road_bed.insert(key, Arc::clone(&bed)) != Some(bed),
+                None => self.road_bed.remove(&key).is_some(),
+            };
+            if old {
+                bedded.insert(key);
+            }
+        }
+
         // Effective chunks that may be out of date.
         let mut dirty = ground.clone();
         dirty.extend(painted.iter().copied());
+        dirty.extend(bedded);
         for (id, object) in step.objects {
             let old = self.objects.get(&id).cloned();
             if old == object {
@@ -795,9 +1046,12 @@ impl Document {
             if let Some(site) = self.sites.remove(&id) {
                 dirty.extend(layer_chunks(&site));
             }
+            for footprint in old.iter().chain(&object).map(|o| o.footprint()) {
+                changes.squares.extend(scatter::squares_under(&footprint));
+            }
             match object {
                 Some(object) => {
-                    let site = object::site(&self.carved, &object);
+                    let site = object::site(&self.graded, &object);
                     dirty.extend(layer_chunks(&site));
                     self.sites.insert(id, site);
                     self.objects.insert(id, object);
@@ -818,7 +1072,7 @@ impl Document {
                 let Some(object) = self.objects.get(id) else {
                     continue;
                 };
-                let new = object::site(&self.carved, object);
+                let new = object::site(&self.graded, object);
                 if new != *site {
                     dirty.extend(layer_chunks(site));
                     dirty.extend(layer_chunks(&new));
@@ -834,7 +1088,8 @@ impl Document {
             .filter_map(|s| s.layer.as_ref())
             .collect();
         for key in dirty {
-            let chunk = object::compose(&self.carved, key, &layers);
+            let bed = self.road_bed.get(&key).map(|b| b.as_slice());
+            let chunk = object::compose(&self.graded, key, &layers, bed);
             let old = self.effective.chunk(key).cloned();
             if changes.compare(key, old.as_deref(), chunk.as_deref()) {
                 self.effective.replace(key, chunk);
@@ -868,4 +1123,5 @@ pub(crate) struct Parts {
     pub(crate) kinds: Vec<Kind>,
     pub(crate) scatter: BTreeMap<(i32, i32), Vec<scatter::Stored>>,
     pub(crate) next_id: u64,
+    pub(crate) roads: Network,
 }

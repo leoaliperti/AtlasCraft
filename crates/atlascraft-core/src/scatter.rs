@@ -39,6 +39,22 @@ pub const SCALE_RANGE: (f64, f64) = (0.1, 10.0);
 const MAX_CANDIDATES: f64 = 2_000_000.0;
 /// Side of the squares instances are stored in, in metres. At least the largest spacing.
 pub(crate) const CELL: f64 = 64.0;
+/// Side of those squares, for whoever keeps something per square.
+pub const SQUARE_SIZE: f64 = CELL;
+
+/// The squares that the box around a polygon reaches.
+pub(crate) fn squares_under(polygon: &[[f64; 2]]) -> impl Iterator<Item = (i32, i32)> + use<> {
+    let mut low = [f64::MAX; 2];
+    let mut high = [f64::MIN; 2];
+    for p in polygon {
+        for axis in 0..2 {
+            low[axis] = low[axis].min(p[axis]);
+            high[axis] = high[axis].max(p[axis]);
+        }
+    }
+    let (first, last) = (cell_of(low), cell_of(high));
+    (first.1..=last.1).flat_map(move |z| (first.0..=last.0).map(move |x| (x, z)))
+}
 
 /// How an instance stands on a slope.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +65,8 @@ pub enum Align {
     Upright,
     /// Tilted with the ground.
     Slope,
+    /// Vertical, its front turned to the nearest road.
+    Road,
 }
 
 /// One asset of a preset and how often it is picked compared with the others.
@@ -281,7 +299,7 @@ impl Scattered<'_> {
 }
 
 /// Footprints by the square of 32 m they reach into.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Footprints {
     polygons: Vec<Vec<[f64; 2]>>,
     squares: HashMap<(i32, i32), Vec<usize>>,
@@ -354,6 +372,7 @@ pub struct PaintReport {
     pub in_water: usize,
     pub too_steep: usize,
     pub on_objects: usize,
+    pub on_roads: usize,
     pub too_close: usize,
 }
 

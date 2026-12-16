@@ -1,7 +1,8 @@
 //! The `.atlas` project file: a ZIP with `project.json`, one `chunks/X_Z.bin` per chunk of
 //! painted terrain, `objects.json`, `water.json` (river and lake rules), `brushes.json` (saved
 //! presets), `scatter.json` and `scatter.bin` (painted instances) and `assets/<id>/` for each
-//! asset in use. Version 1 had no objects and version 2 nothing after them; both are still read.
+//! asset in use. `roads.json` holds the road network. Version 1 had no objects, version 2
+//! nothing after them and version 3 no roads; all are still read.
 //!
 //! A chunk entry holds its samples row by row along X as little-endian `i32` centimetres, with
 //! `i32::MIN` for void. Files are untrusted: every size is limited and every value checked.
@@ -11,6 +12,7 @@ use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
+use atlascraft_roads::graph::{MAX_JSON_BYTES, Network};
 use craft_zip::{Archive, Compression, Limits, Writer};
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +29,8 @@ use crate::water::{Lake, MAX_LAKES, MAX_RIVERS, River};
 use crate::{Document, Settings};
 
 const FORMAT: &str = "atlascraft-project";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
+const ROADS: &str = "roads.json";
 const WATER: &str = "water.json";
 const MAX_WATER_BYTES: u64 = 8 * 1024 * 1024;
 const BRUSHES: &str = "brushes.json";
@@ -61,6 +64,8 @@ pub enum ProjectError {
     Version(u32),
     #[error("invalid project settings: {0}")]
     Settings(#[from] serde_json::Error),
+    #[error("invalid road network: {0}")]
+    Roads(#[from] atlascraft_roads::graph::RoadError),
     #[error("invalid entry {0:?}")]
     Entry(String),
 }
@@ -141,6 +146,7 @@ struct Read {
     brushes: StoredBrushes,
     kinds: StoredKinds,
     scatter: Vec<u8>,
+    roads: Network,
 }
 
 /// Builds the contents from their stored form and the embedded files, using every asset.
@@ -280,6 +286,7 @@ fn restore(
         kinds,
         scatter,
         next_id: stored.next_id,
+        roads: read.roads,
     })
 }
 
@@ -413,6 +420,8 @@ impl Document {
         let json = serde_json::to_vec(&kinds)?;
         writer.add(KINDS, &json, Compression::Deflated)?;
         writer.add(SCATTER, &records, Compression::Deflated)?;
+        let roads = self.road_network().to_json()?;
+        writer.add(ROADS, roads.as_bytes(), Compression::Deflated)?;
         // Only the assets in use are embedded.
         let assets: BTreeMap<&str, &Arc<Asset>> = self
             .objects()
@@ -435,7 +444,7 @@ impl Document {
             return Err(ProjectError::TooLarge);
         }
         let limits = Limits {
-            max_entries: (MAX_CHUNKS + 2 * MAX_ASSETS) as u64 + 6,
+            max_entries: (MAX_CHUNKS + 2 * MAX_ASSETS) as u64 + 7,
             max_total_bytes: (MAX_CHUNKS * CHUNK_BYTES + MAX_ASSET_BYTES) as u64
                 + MAX_ASSETS as u64 * MAX_DESCRIPTION_BYTES
                 + MAX_MANIFEST_BYTES
@@ -443,6 +452,7 @@ impl Document {
                 + MAX_WATER_BYTES
                 + MAX_BRUSHES_BYTES
                 + MAX_KINDS_BYTES
+                + MAX_JSON_BYTES as u64
                 + (MAX_SCATTERED * RECORD) as u64,
         };
         let mut archive = Archive::open(bytes, limits)?;
@@ -498,6 +508,14 @@ impl Document {
                     KINDS => read.kinds = serde_json::from_slice(&data)?,
                     _ => read.scatter = data,
                 }
+                continue;
+            }
+            if manifest.version >= 4 && name == ROADS {
+                let data = archive
+                    .read(&name, MAX_JSON_BYTES as u64)?
+                    .ok_or_else(invalid)?;
+                let json = std::str::from_utf8(&data).map_err(|_| invalid())?;
+                read.roads = Network::from_json(json)?;
                 continue;
             }
             if manifest.version >= 2

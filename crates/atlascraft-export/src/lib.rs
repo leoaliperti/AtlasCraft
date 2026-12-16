@@ -23,7 +23,8 @@
 //!
 //! Never-painted ground is the sea bed, [`SEA_BED_DEPTH`] metres below the lowest of sea level
 //! and the painted ground, and a separate water surface covers it at the height of the editor's
-//! sea. Rivers and lakes are a second water mesh (`inland-water`). Material weights follow the slope and height rules of the editor's viewport.
+//! sea. Rivers and lakes are a second water mesh (`inland-water`). Roads and bridges are one
+//! model per chunk (`road-network_X_Z`) with a material per surface. Material weights follow the slope and height rules of the editor's viewport.
 
 mod ground;
 mod map_glb;
@@ -140,6 +141,13 @@ pub fn export<E: std::error::Error + 'static>(
             ..Report::default()
         },
     };
+    // Roads that are not as asked are exported as they are, and said so.
+    out.report.notes.extend(
+        document
+            .road_warnings()
+            .iter()
+            .map(|warning| format!("Roads: {}.", warning.message)),
+    );
     match format {
         Format::Unity => unity::export(document, &ground, options, &mut out)?,
         Format::Unreal => unreal::export(document, &ground, &mut out)?,

@@ -1,9 +1,13 @@
 //! The central 3D view: input, camera, painting and the picture of the map.
 
-use std::collections::BTreeSet;
-use std::time::Instant;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
-use atlascraft_core::{ChunkKey, Command, CommandError, Shape, Terrain};
+use atlascraft_core::scatter::SQUARE_SIZE;
+use atlascraft_core::{
+    ChunkKey, Command, CommandError, Document, Mode, PaintReport, Shape, Terrain,
+    terrain::CHUNK_SAMPLES,
+};
 use atlascraft_render::{BrushOutline, Camera, Look, Viewport, objects};
 use eframe::egui::{self, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Ui};
 use eframe::egui_wgpu::RenderState;
@@ -12,9 +16,11 @@ use glam::{Vec2, Vec3};
 
 use crate::brush::Brush;
 use crate::i18n::Translator;
+use crate::nature::{Drawing, Kind, Settings, explain};
 use crate::place::Editing;
+use crate::plan::Plan;
 use crate::player_view::Visit;
-use crate::session::Session;
+use crate::session::{Erase, Session};
 
 /// Radians of orbit per point of pointer movement.
 const ORBIT_SPEED: f32 = 0.006;
@@ -26,6 +32,8 @@ const START_DISTANCE: f32 = 175.0;
 const DRAG_THRESHOLD: f32 = 6.0;
 /// Degrees of free rotation per wheel notch.
 const TURN_PER_NOTCH: f64 = 5.0;
+/// Shortest time between two previews of a drawing.
+const PLAN_EVERY: Duration = Duration::from_millis(40);
 
 /// What the interface around the view says about editing.
 #[derive(Clone, Copy)]
@@ -38,6 +46,10 @@ pub struct Options<'a> {
     pub adapt_terrain: bool,
     /// Something else is being asked of the user; the map does not react to input.
     pub blocked: bool,
+    /// The water or scatter tool in use instead of a brush.
+    pub tool: Option<Kind>,
+    pub settings: &'a Settings,
+    pub erase: Erase,
 }
 
 /// An edit the core refused: what was being done, to translate, and why.
@@ -85,11 +97,63 @@ pub struct MapView {
     editing: Editing,
     /// Where the button went down on an object.
     pressed_at: Option<Pos2>,
-    /// What the drawn objects were made from: the pending command, the map's revision and the
-    /// selection. `None` to make them again.
-    shown: Option<(Option<Command>, u64, Option<u64>)>,
+    /// What the drawn objects were made from: the pending command, the map's revision, the
+    /// selection and the number of the preview. `None` to make them again.
+    shown: Option<(Option<Command>, u64, Option<u64>, u64)>,
     /// Chunks drawn as a pending command would leave them.
     previewed: BTreeSet<ChunkKey>,
+    tool: Option<Kind>,
+    drawing: Drawing,
+    /// Where the button went down to draw.
+    drawn_from: Option<Pos2>,
+    preview: Preview,
+    /// Something to tell the user about what was just applied, already translated.
+    note: Option<String>,
+}
+
+/// The preview of what is being drawn.
+#[derive(Default)]
+struct Preview {
+    /// The commands and the map revision the preview was made for.
+    of: Option<(Vec<Command>, u64)>,
+    plan: Option<Result<Plan, CommandError>>,
+    /// Counts the previews, so that each is uploaded once.
+    number: u64,
+    /// When the last one was made and how long it took.
+    made: Option<(Instant, Duration)>,
+}
+
+impl Preview {
+    fn clear(&mut self) {
+        if self.plan.take().is_some() {
+            self.number += 1;
+        }
+        self.of = None;
+    }
+
+    /// Brings the preview up to date with `commands`, no more often than its cost allows.
+    fn update(&mut self, context: &egui::Context, session: &Session, commands: Vec<Command>) {
+        if commands.is_empty() {
+            self.clear();
+            return;
+        }
+        let wanted = (commands, session.revision());
+        if self.of.as_ref() == Some(&wanted) {
+            return;
+        }
+        if let Some((at, took)) = self.made {
+            let wait = (took * 3).max(PLAN_EVERY).saturating_sub(at.elapsed());
+            if !wait.is_zero() {
+                context.request_repaint_after(wait);
+                return;
+            }
+        }
+        let start = Instant::now();
+        self.plan = Some(Plan::new(session.document(), &wanted.0));
+        self.made = Some((start, start.elapsed()));
+        self.of = Some(wanted);
+        self.number += 1;
+    }
 }
 
 impl MapView {
@@ -112,7 +176,17 @@ impl MapView {
             pressed_at: None,
             shown: None,
             previewed: BTreeSet::new(),
+            tool: None,
+            drawing: Drawing::default(),
+            drawn_from: None,
+            preview: Preview::default(),
+            note: None,
         }
+    }
+
+    /// Takes what there is to tell about the last drawing applied.
+    pub fn take_note(&mut self) -> Option<String> {
+        self.note.take()
     }
 
     /// The user started to drag an asset out of the library.
@@ -130,6 +204,7 @@ impl MapView {
 
     /// Drops whatever is being dragged or turned.
     pub fn cancel_gesture(&mut self) {
+        self.drawing.cancel();
         if self.editing.is_dragging() || self.editing.is_turning() {
             self.editing.cancel();
         }
@@ -167,6 +242,8 @@ impl MapView {
             .pick(eye, forward, PICK_DISTANCE)
             .unwrap_or(eye);
         self.editing = Editing::default();
+        self.drawing.cancel();
+        self.preview.clear();
         let solids = session.document().solids();
         let mut visit = Visit::new(session.terrain(), solids, self.camera, at);
         visit.capture(context, true);
@@ -199,7 +276,15 @@ impl MapView {
             selecting,
             adapt_terrain,
             blocked,
+            tool,
+            settings,
+            erase,
         } = options;
+        if tool != self.tool {
+            self.tool = tool;
+            self.drawing.cancel();
+            self.preview.clear();
+        }
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         if rect.width() < 1.0 || rect.height() < 1.0 {
@@ -240,7 +325,10 @@ impl MapView {
         result = result.and(edited);
         let mut result = result.map_err(|error| (OBJECT_REFUSED, error));
         if !objects {
-            let painted = self.paint(ui, rect, &response, session, brush, blocked);
+            let painted = match tool {
+                Some(kind) => self.draw_input(ui, rect, &response, session, kind, options),
+                None => self.paint(ui, rect, &response, session, options),
+            };
             result = result.and(painted.map_err(|error| (PAINT_REFUSED, error)));
         }
         self.upload(ui.ctx(), session);
@@ -272,31 +360,85 @@ impl MapView {
             None => self.hover,
         };
         let ground = self.hover.map(ground_position);
+        let drawing = tool.filter(|_| !blocked && !self.editing.is_dragging());
+        match drawing {
+            Some(kind) => {
+                let hover = ground.filter(|_| self.pivot.is_none()).map(snapped);
+                let commands = self
+                    .drawing
+                    .commands(kind, settings, session.document(), hover);
+                self.preview.update(ui.ctx(), session, commands);
+            }
+            None => self.preview.clear(),
+        }
         let shown = self.show_objects(ui.ctx(), session, ground, adapt_terrain);
         let result = result.and(shown.map_err(|error| (OBJECT_REFUSED, error)));
 
+        // The outline of the tool in hand: its radius, and how it fades and is shaped.
+        let (radius, hardness, square) = match tool {
+            None => (
+                brush.radius(),
+                if brush.mode == Mode::Erase {
+                    0.0
+                } else {
+                    brush.hardness / 100.0
+                },
+                brush.shape == Shape::Square,
+            ),
+            Some(Kind::River) => (settings.river_width / 2.0, 0.0, false),
+            Some(Kind::Lake) => (1.0, 0.0, false),
+            Some(Kind::Forest | Kind::Brush) => (settings.radius, 0.0, false),
+        };
         let outline = center
             .filter(|_| self.pivot.is_none() && !selecting && !self.editing.is_dragging())
             .map(|p| BrushOutline {
                 center: [p.x, p.z],
-                radius: brush.radius() as f32,
-                hardness: (brush.hardness / 100.0) as f32,
-                square: brush.shape == Shape::Square,
+                radius: radius as f32,
+                hardness: hardness as f32,
+                square,
             });
         self.draw(ui, rect, outline);
-        if let Some(hint) = self.editing.hint() {
+        if let Some(kind) = drawing {
+            if kind == Kind::River {
+                self.draw_line(ui, rect, settings, session, ground.map(snapped));
+            }
+            let hint = self.drawing_hint(kind, translator);
+            show_hint(ui, rect, &hint);
+        } else if let Some(hint) = self.editing.hint() {
             show_hint(ui, rect, translator.t(hint));
+        } else if tool.is_none()
+            && !selecting
+            && brush.mode == Mode::Erase
+            && erase.water
+            && let Some(at) = ground
+        {
+            let (rivers, lakes) = session.document().water_near(&[at], brush.radius());
+            if !rivers.is_empty() || !lakes.is_empty() {
+                let text = format!(
+                    "{} · {}: {} · {}: {}",
+                    translator.t("The eraser removes"),
+                    translator.t("rivers"),
+                    rivers.len(),
+                    translator.t("lakes"),
+                    lakes.len(),
+                );
+                show_hint(ui, rect, &text);
+            }
         }
         result
     }
 
     /// Whether something is selected or dragged, which Esc lets go of.
     pub fn has_object(&self) -> bool {
-        self.editing.selected().is_some() || self.editing.is_dragging()
+        self.editing.selected().is_some() || self.editing.is_dragging() || self.drawing.is_pending()
     }
 
     /// Drops the drag or the rotation, else the selection.
     pub fn escape(&mut self) {
+        if self.drawing.is_pending() {
+            self.drawing.cancel();
+            return;
+        }
         self.editing.cancel();
         self.pressed_at = None;
     }
@@ -404,8 +546,213 @@ impl MapView {
         result
     }
 
+    /// Draws rivers, lakes, forests and brush strokes with the left button; the map changes only
+    /// when a drawing is finished.
+    fn draw_input(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        response: &egui::Response,
+        session: &mut Session,
+        kind: Kind,
+        options: Options<'_>,
+    ) -> Result<(), CommandError> {
+        let settings = options.settings;
+        let mut result = Ok(());
+        if options.blocked {
+            self.drawing.cancel();
+            return result;
+        }
+        let events = ui.input(|i| i.events.clone());
+        for event in events {
+            match event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers,
+                } if !modifiers.shift && rect.contains(pos) && response.contains_pointer() => {
+                    surrender_focus(ui.ctx());
+                    if let Some(point) = self.pick(rect, pos, session.terrain()) {
+                        self.drawing.press(snapped(ground_position(point)));
+                        self.drawn_from = Some(pos);
+                    }
+                }
+                egui::Event::PointerMoved(pos) if self.drawing.is_pressed() => {
+                    self.draw_to(rect, pos, session);
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    ..
+                } if self.drawing.is_pressed() => {
+                    self.draw_to(rect, pos, session);
+                    // A lake goes where the button went down.
+                    let commands = self
+                        .drawing
+                        .commands(kind, settings, session.document(), None);
+                    if self.drawing.release(kind, settings) {
+                        let commands = if kind == Kind::River {
+                            self.drawing
+                                .commands(kind, settings, session.document(), None)
+                        } else {
+                            commands
+                        };
+                        result = result.and(self.apply(session, kind, commands, options));
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                } if kind == Kind::River && rect.contains(pos) && response.contains_pointer() => {
+                    result = result.and(self.finish_river(session, options));
+                }
+                _ => {}
+            }
+        }
+        // The release can be lost, for example when the window loses the focus.
+        if self.drawing.is_pressed() && !ui.input(|i| i.pointer.primary_down()) {
+            self.drawing.cancel();
+        }
+        if kind == Kind::River && !ui.ctx().text_edit_focused() {
+            let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+            if pressed(Key::Backspace) {
+                self.drawing.step_back();
+            }
+            if pressed(Key::Enter) {
+                result = result.and(self.finish_river(session, options));
+            }
+        }
+        result
+    }
+
+    fn draw_to(&mut self, rect: Rect, pos: Pos2, session: &Session) {
+        let far = self
+            .drawn_from
+            .is_some_and(|from| from.distance(pos) > DRAG_THRESHOLD);
+        if let Some(point) = self.pick(rect, pos, session.terrain()) {
+            self.drawing.move_to(snapped(ground_position(point)), far);
+        }
+    }
+
+    fn finish_river(
+        &mut self,
+        session: &mut Session,
+        options: Options<'_>,
+    ) -> Result<(), CommandError> {
+        let commands =
+            self.drawing
+                .commands(Kind::River, options.settings, session.document(), None);
+        self.apply(session, Kind::River, commands, options)
+    }
+
+    fn apply(
+        &mut self,
+        session: &mut Session,
+        kind: Kind,
+        commands: Vec<Command>,
+        options: Options<'_>,
+    ) -> Result<(), CommandError> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let translator = options.translator;
+        match session.edit_all(&commands) {
+            Ok(painted) => {
+                self.drawing.applied();
+                // Short: the status bar is narrow, and the preview already said what was left out.
+                self.note = painted.map(|report| {
+                    let added = report.instances + report.objects;
+                    format!("{}: {added}", translator.t("Items added"))
+                });
+                self.preview.clear();
+                Ok(())
+            }
+            Err(error) => {
+                // The points of a river stay, to be put right.
+                if kind != Kind::River {
+                    self.drawing.cancel();
+                }
+                self.note = Some(format!(
+                    "{}: {}",
+                    translator.t(PAINT_REFUSED),
+                    explain(translator, &error)
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    /// The line of the river being drawn, over the picture.
+    fn draw_line(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        settings: &Settings,
+        session: &Session,
+        hover: Option<[f64; 2]>,
+    ) {
+        let view = self.camera.view_projection(rect.width() / rect.height());
+        let terrain = session.terrain();
+        let screen = |[x, z]: [f64; 2]| {
+            let (x, z) = (x as f32, z as f32);
+            let y = terrain.height_at(x, z).unwrap_or(0.0).max(0.0) + 0.5;
+            let clip = view * Vec3::new(x, y, z).extend(1.0);
+            (clip.w > 0.0).then(|| {
+                Pos2::new(
+                    rect.center().x + clip.x / clip.w * rect.width() * 0.5,
+                    rect.center().y - clip.y / clip.w * rect.height() * 0.5,
+                )
+            })
+        };
+        let points: Vec<Pos2> = self
+            .drawing
+            .line(settings, hover)
+            .into_iter()
+            .filter_map(screen)
+            .collect();
+        let painter = ui.painter_at(rect);
+        let stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+        for pair in points.windows(2) {
+            if let &[a, b] = pair {
+                painter.line_segment([a, b], stroke);
+            }
+        }
+        for point in points {
+            painter.circle_filled(point, 3.5, egui::Color32::WHITE);
+        }
+    }
+
+    /// What can be done with the drawing tool, and what its preview shows.
+    fn drawing_hint(&self, kind: Kind, translator: &Translator) -> String {
+        let t = |key: &'static str| translator.t(key).to_owned();
+        let how = match kind {
+            Kind::River => t(
+                "Click points or drag a line downstream; Enter or double-click makes the river, Backspace takes a point back, Esc cancels",
+            ),
+            Kind::Lake => t("Click to fill the basin; [ and ] change the water level"),
+            Kind::Forest | Kind::Brush => t("Drag to paint; release to confirm, Esc to cancel"),
+        };
+        let shows = match &self.preview.plan {
+            Some(Err(error)) => Some(explain(translator, error)),
+            Some(Ok(plan)) => match (&plan.painted, plan.lake_area) {
+                (Some(report), _) => Some(painted_note(translator, report)),
+                (None, Some(area)) => Some(format!("{}: {area:.0} m²", t("Lake area"))),
+                _ => None,
+            },
+            None => None,
+        };
+        match shows {
+            Some(shows) => format!("{shows}\n{how}"),
+            None => how,
+        }
+    }
+
     /// Makes the drawn objects, the ghost and the previewed ground match the map and what is
-    /// being dragged.
+    /// being dragged or drawn.
     fn show_objects(
         &mut self,
         context: &egui::Context,
@@ -414,7 +761,12 @@ impl MapView {
         adapt_terrain: bool,
     ) -> Result<(), CommandError> {
         let command = self.editing.command(ground, adapt_terrain);
-        let wanted = Some((command, session.revision(), self.editing.selected()));
+        let wanted = Some((
+            command,
+            session.revision(),
+            self.editing.selected(),
+            self.preview.number,
+        ));
         if self.shown == wanted {
             return Ok(());
         }
@@ -425,15 +777,19 @@ impl MapView {
             Some(Err(error)) => (None, Err(error)),
             None => (None, Ok(())),
         };
+        let plan = self.preview.plan.as_ref().and_then(|p| p.as_ref().ok());
         let device = &self.render_state.device;
         let next = preview
             .as_ref()
             .map(|p| p.changes.remesh.clone())
+            .or_else(|| plan.map(|p| p.chunks.clone()))
             .unwrap_or_default();
         let stale: BTreeSet<ChunkKey> = self.previewed.union(&next).copied().collect();
         if !stale.is_empty() {
-            let terrain = preview.as_ref().map_or(document.terrain(), |p| &p.terrain);
+            let drawn = plan.map_or(document, |p| &p.document);
+            let terrain = preview.as_ref().map_or(drawn.terrain(), |p| &p.terrain);
             self.viewport.update(device, terrain, &stale);
+            upload_water(&mut self.viewport, device, drawn, &stale);
         }
         self.previewed = next;
 
@@ -452,7 +808,7 @@ impl MapView {
                 objects::instances(&placed, look, &mut solid);
             }
         }
-        let mut ghost = Vec::new();
+        let mut ghost = plan.map_or_else(Vec::new, |p| p.ghosts.clone());
         if let Some(placed) = ghost_of {
             objects::instances(placed, Look::Ghost, &mut ghost);
         }
@@ -498,16 +854,35 @@ impl MapView {
         let device = &self.render_state.device;
         if stale.everything {
             self.viewport.load(device, session.terrain());
+            let document = session.document();
+            let wet = document.water().chunks().map(|(key, _)| key).collect();
+            upload_water(&mut self.viewport, device, document, &wet);
+            let squares = document.instance_squares().collect();
+            upload_scatter(&mut self.viewport, device, document, &squares);
             self.camera = start_camera(self.viewport.bounds());
             self.held = None;
             self.editing = Editing::default();
+            self.drawing.cancel();
+            self.preview.clear();
             self.previewed.clear();
-        } else if !stale.chunks.is_empty() || stale.objects {
+        } else if !stale.chunks.is_empty() || stale.objects || !stale.squares.is_empty() {
+            let document = session.document();
             self.viewport
                 .update(device, session.terrain(), &stale.chunks);
+            upload_water(&mut self.viewport, device, document, &stale.chunks);
+            // Instances rest on the ground and give way to water, so theirs follow both.
+            let side = f64::from(document.terrain().cell_size()) * f64::from(CHUNK_SAMPLES);
+            let chunk = |square: i32| (f64::from(square) * SQUARE_SIZE / side).floor() as i32;
+            let mut squares = stale.squares;
+            squares.extend(
+                document
+                    .instance_squares()
+                    .filter(|&(x, z)| stale.chunks.contains(&(chunk(x), chunk(z)))),
+            );
+            upload_scatter(&mut self.viewport, device, document, &squares);
             // Only an agent changes the map during Player View.
             if let Some(visit) = &mut self.visit {
-                visit.set_solids(session.document().solids());
+                visit.set_solids(document.solids());
                 visit.rest_on(session.terrain());
             }
         } else {
@@ -555,9 +930,10 @@ impl MapView {
         rect: Rect,
         response: &egui::Response,
         session: &mut Session,
-        brush: Brush,
-        blocked: bool,
+        options: Options<'_>,
     ) -> Result<(), CommandError> {
+        let (brush, blocked) = (options.brush, options.blocked);
+        let erase = (brush.mode == Mode::Erase).then_some(options.erase);
         let events = ui.input(|i| i.events.clone());
         let mut points = Vec::new();
         let mut result = Ok(());
@@ -576,7 +952,10 @@ impl MapView {
                     surrender_focus(ui.ctx());
                     self.held = Some(session.terrain().clone());
                     if let Some(point) = self.stroke_point(rect, pos) {
-                        result = result.and(session.begin_stroke(brush, point));
+                        result = result.and(match erase {
+                            Some(what) => session.begin_erase(brush, what, point),
+                            None => session.begin_stroke(brush, point),
+                        });
                     }
                 }
                 egui::Event::PointerMoved(pos) if session.is_painting() => {
@@ -757,12 +1136,63 @@ impl MapView {
     }
 }
 
+fn upload_water(
+    viewport: &mut Viewport,
+    device: &wgpu::Device,
+    document: &Document,
+    chunks: &BTreeSet<ChunkKey>,
+) {
+    for &key in chunks {
+        viewport.set_water(device, key, &document.chunk_water_quads(key));
+    }
+}
+
+fn upload_scatter(
+    viewport: &mut Viewport,
+    device: &wgpu::Device,
+    document: &Document,
+    squares: &BTreeSet<(i32, i32)>,
+) {
+    let mut found: BTreeMap<(i32, i32), Vec<_>> =
+        squares.iter().map(|&s| (s, Vec::new())).collect();
+    for (square, instance) in document.instances_in(squares) {
+        found.entry(square).or_default().push(instance);
+    }
+    for (square, instances) in found {
+        viewport.set_scatter(device, square, &instances);
+    }
+}
+
+/// What a paint command did, or would do.
+fn painted_note(translator: &Translator, report: &PaintReport) -> String {
+    let added = report.instances + report.objects;
+    let mut text = format!("{}: {added}", translator.t("Items to add"));
+    for (count, reason) in [
+        (report.off_map, translator.t("off the ground")),
+        (report.in_water, translator.t("in water")),
+        (report.too_steep, translator.t("too steep")),
+        (report.on_objects, translator.t("on objects")),
+        (report.too_close, translator.t("too close")),
+    ] {
+        if count > 0 {
+            text.push_str(&format!(" · {count} {reason}"));
+        }
+    }
+    text
+}
+
+/// A point rounded to half a metre, so that the preview does not follow every tremor.
+fn snapped(point: [f64; 2]) -> [f64; 2] {
+    point.map(|v| (v * 2.0).round() / 2.0)
+}
+
 /// Says, on top of the map, what can be done with what is selected or dragged.
 fn show_hint(ui: &Ui, rect: Rect, text: &str) {
     let visuals = ui.visuals();
     let font = egui::TextStyle::Body.resolve(ui.style());
     let color = visuals.text_color();
-    let text = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+    let width = (rect.width() - 40.0).max(100.0);
+    let text = ui.painter().layout(text.to_owned(), font, color, width);
     let at = Pos2::new(rect.center().x - text.size().x * 0.5, rect.top() + 12.0);
     let back = Rect::from_min_size(at, text.size()).expand2(egui::vec2(10.0, 6.0));
     ui.painter().rect_filled(back, 6.0, visuals.panel_fill);

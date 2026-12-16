@@ -20,13 +20,13 @@ pub enum Material {
 /// Positions are kept in double precision; renderers should make them
 /// camera-relative before narrowing. Triangles wind anticlockwise seen from
 /// their visible side.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Mesh {
     pub positions: Vec<[f64; 3]>,
     pub indices: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Meshes(pub BTreeMap<Material, Mesh>);
 
 pub(crate) fn p3(p: Point, y: f64) -> [f64; 3] {

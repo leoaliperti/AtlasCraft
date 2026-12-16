@@ -3,7 +3,9 @@
 pub mod camera;
 pub mod mesh;
 pub mod objects;
+mod scatter;
 pub mod viewport;
+mod water;
 
 pub use camera::Camera;
 pub use objects::{Instance, Look};
