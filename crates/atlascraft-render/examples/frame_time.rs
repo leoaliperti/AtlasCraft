@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use atlascraft_core::Chunk;
+use atlascraft_core::demo;
 use atlascraft_render::{Camera, Viewport};
 use glam::Vec3;
 
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
 
-    let mut viewport = Viewport::new(&device, &Chunk::hills(1.0, 7));
+    let mut viewport = Viewport::new(&device, &demo::hills(128, 7));
     viewport.resize(&device, [width, height]);
     let target = Vec3::new(64.0, 0.0, 64.0);
     let mut times = Vec::with_capacity(FRAMES);

@@ -1,7 +1,7 @@
-//! Draws a terrain chunk and the ground grid into an offscreen texture. Nothing is drawn until
+//! Draws the terrain and the ground grid into an offscreen texture. Nothing is drawn until
 //! the owner asks for it, so an idle viewport costs no GPU time.
 
-use atlascraft_core::{Chunk, terrain};
+use atlascraft_core::{Terrain, terrain};
 use glam::Vec3;
 use wgpu::util::DeviceExt as _;
 
@@ -36,22 +36,27 @@ struct Targets {
     depth: wgpu::TextureView,
 }
 
+struct Mesh {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    index_count: u32,
+}
+
 /// GPU state of the viewport.
 pub struct Viewport {
     terrain_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
-    index_count: u32,
+    /// `None` while the map has no cell.
+    mesh: Option<Mesh>,
     grid_center: [f32; 2],
     targets: Option<Targets>,
 }
 
 impl Viewport {
-    /// Creates the pipelines and uploads `chunk`.
-    pub fn new(device: &wgpu::Device, chunk: &Chunk) -> Self {
+    /// Creates the pipelines and uploads `terrain`.
+    pub fn new(device: &wgpu::Device, terrain: &Terrain) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("viewport.wgsl"));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("viewport frame"),
@@ -150,28 +155,38 @@ impl Viewport {
             false,
         );
 
-        let (vertices, indices) = mesh(chunk);
-        let index_count = indices.len() as u32;
-        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain vertices"),
-            contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+        let (vertices, indices) = mesh(terrain);
+        // The grid is centred on the terrain, or on the origin of an empty map.
+        let (low, high) = vertices
+            .iter()
+            .map(|v| Vec3::from(v.position))
+            .fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |(low, high), p| {
+                (low.min(p), high.max(p))
+            });
+        let center = match vertices.is_empty() {
+            true => Vec3::ZERO,
+            false => (low + high) * 0.5,
+        };
+        let mesh = (!indices.is_empty()).then(|| Mesh {
+            index_count: indices.len() as u32,
+            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("terrain vertices"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("terrain indices"),
+                contents: bytemuck::cast_slice(&indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
         });
-        let indices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("terrain indices"),
-            contents: bytemuck::cast_slice(&indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let center = chunk.size() * 0.5;
         Self {
             terrain_pipeline,
             grid_pipeline,
             uniform,
             bind_group,
-            vertices,
-            indices,
-            index_count,
-            grid_center: [center, center],
+            mesh,
+            grid_center: [center.x, center.z],
             targets: None,
         }
     }
@@ -264,10 +279,12 @@ impl Viewport {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_pipeline(&self.terrain_pipeline);
-            pass.set_vertex_buffer(0, self.vertices.slice(..));
-            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..self.index_count, 0, 0..1);
+            if let Some(mesh) = &self.mesh {
+                pass.set_pipeline(&self.terrain_pipeline);
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+            }
             // The grid is transparent, so it goes after everything opaque.
             pass.set_pipeline(&self.grid_pipeline);
             pass.draw(0..6, 0..1);
@@ -276,28 +293,35 @@ impl Viewport {
     }
 }
 
-fn mesh(chunk: &Chunk) -> (Vec<Vertex>, Vec<u32>) {
-    let side = terrain::SAMPLES;
-    let mut vertices = Vec::with_capacity(side * side);
-    for z in 0..side {
-        for x in 0..side {
-            let position = [
-                x as f32 * chunk.cell_size(),
-                chunk.sample(x, z),
-                z as f32 * chunk.cell_size(),
-            ];
-            vertices.push(Vertex {
-                position,
-                normal: chunk.normal(x, z).to_array(),
-            });
-        }
-    }
-    let mut indices = Vec::with_capacity(terrain::CELLS * terrain::CELLS * 6);
-    let row = side as u32;
-    for z in 0..terrain::CELLS as u32 {
-        for x in 0..terrain::CELLS as u32 {
-            let i = z * row + x;
-            indices.extend([i, i + row, i + 1, i + 1, i + row, i + row + 1]);
+/// Two triangles for every existing cell; corners are shared within a chunk.
+fn mesh(terrain: &Terrain) -> (Vec<Vertex>, Vec<u32>) {
+    const CELLS: i32 = terrain::CHUNK_SAMPLES;
+    const SIDE: i32 = CELLS + 1;
+    let size = terrain.cell_size();
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for ((key_x, key_z), _) in terrain.chunks() {
+        let mut shared = vec![None; (SIDE * SIDE) as usize];
+        for z in 0..CELLS {
+            for x in 0..CELLS {
+                let (ix, iz) = (key_x * CELLS + x, key_z * CELLS + z);
+                let Some([h00, h10, h01, h11]) = terrain.cell(ix, iz) else {
+                    continue;
+                };
+                let corners = [(0, 0, h00), (1, 0, h10), (0, 1, h01), (1, 1, h11)];
+                let [a, b, c, d] = corners.map(|(dx, dz, height)| {
+                    let slot = &mut shared[((z + dz) * SIDE + x + dx) as usize];
+                    *slot.get_or_insert_with(|| {
+                        let (ix, iz) = (ix + dx, iz + dz);
+                        vertices.push(Vertex {
+                            position: [ix as f32 * size, height, iz as f32 * size],
+                            normal: terrain.normal(ix, iz).to_array(),
+                        });
+                        vertices.len() as u32 - 1
+                    })
+                });
+                indices.extend([a, c, b, b, c, d]);
+            }
         }
     }
     (vertices, indices)

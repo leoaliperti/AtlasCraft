@@ -343,7 +343,12 @@ dependencies = [
 name = "atlascraft-core"
 version = "0.1.0"
 dependencies = [
+ "craft-atomic",
+ "craft-zip",
  "glam",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1885,6 +1890,16 @@ dependencies = [
  "quick-xml 0.41.0",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-zip"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=27d416a82d102b606d95a57773459ca7e2b68862#27d416a82d102b606d95a57773459ca7e2b68862"
+dependencies = [
+ "flate2",
+ "thiserror 2.0.21",
+ "zip",
 ]
 
 [[package]]

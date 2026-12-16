@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use atlascraft_core::Chunk;
+use atlascraft_core::{Terrain, demo};
 use atlascraft_render::{Camera, Viewport};
 use eframe::egui::{self, Key, PointerButton, Pos2, Rect, Sense, Ui};
 use eframe::egui_wgpu::RenderState;
@@ -16,10 +16,12 @@ const ORBIT_SPEED: f32 = 0.006;
 /// Zoom strength per point of wheel movement.
 const ZOOM_SPEED: f32 = 0.002;
 const PICK_DISTANCE: f32 = 4000.0;
+/// Side of the demonstration terrain in cells of 1 m.
+const DEMO_CELLS: i32 = 128;
 
 pub struct MapView {
     render_state: RenderState,
-    chunk: Chunk,
+    terrain: Terrain,
     viewport: Viewport,
     camera: Camera,
     drawn: Option<Camera>,
@@ -32,13 +34,13 @@ pub struct MapView {
 
 impl MapView {
     pub fn new(render_state: RenderState) -> Self {
-        let chunk = Chunk::hills(1.0, 7);
-        let viewport = Viewport::new(&render_state.device, &chunk);
-        let center = chunk.size() * 0.5;
+        let terrain = demo::hills(DEMO_CELLS, 7);
+        let viewport = Viewport::new(&render_state.device, &terrain);
+        let center = DEMO_CELLS as f32 * terrain.cell_size() * 0.5;
         let camera = Camera::looking_at(Vec3::new(center, 0.0, center), 0.6, -0.65, 175.0);
         Self {
             render_state,
-            chunk,
+            terrain,
             viewport,
             camera,
             drawn: None,
@@ -124,13 +126,7 @@ impl MapView {
             (rect.center().y - at.y) / rect.height(),
         ) * 2.0;
         let direction = self.camera.ray(ndc, rect.width() / rect.height());
-        let eye = self.camera.eye;
-        self.chunk
-            .raycast(eye, direction, PICK_DISTANCE)
-            .or_else(|| {
-                let distance = -eye.y / direction.y;
-                (distance > 0.0 && distance < PICK_DISTANCE).then(|| eye + direction * distance)
-            })
+        self.terrain.pick(self.camera.eye, direction, PICK_DISTANCE)
     }
 
     /// Redraws the picture only when the camera or the size changed, then shows it.

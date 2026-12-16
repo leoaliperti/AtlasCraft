@@ -13,12 +13,17 @@ atlascraft-core = { path = "crates/atlascraft-core" }
 atlascraft-render = { path = "crates/atlascraft-render" }
 bytemuck = { version = "1", features = ["derive"] }
 craft = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862", features = ["ui", "ui-app"] }
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
+craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
 eframe = { version = "0.37", default-features = false, features = ["wgpu", "x11", "wayland", "default_fonts"] }
 egui = { version = "0.37", default-features = false }
 glam = "0.30"
 log = "0.4"
 png = "0.18"
 pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
 wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 
 [workspace.lints.rust]
