@@ -1,86 +1,191 @@
 # AtlasCraft
 
-A lightweight desktop editor for 3D game maps, where a person and an AI agent build the same map together. Written in Rust (egui + wgpu), for Linux, macOS and Windows.
+A desktop editor for 3D game maps, where a person and an AI agent can work on the same map. You shape the ground with brushes, add water, forests, roads and objects, walk around in first person, and export the result for a game engine. Written in Rust (egui and wgpu).
 
-**Status:** early development. The design plan is in [docs/PIANO.md](docs/PIANO.md) (Italian).
+## Status
 
-## Build
+Early development (version 0.1.0). The design plan is in [docs/PIANO.md](docs/PIANO.md) (in Italian); it describes more than what exists today.
 
-Requires Rust 1.95 or newer.
+What has not been verified:
+
+- **Unity and Unreal export.** The importer scripts have never been run inside either engine.
+- **Chat tab.** The three adapters are tested only against fake CLIs (shell scripts), not against the real Claude Code, Codex or opencode in the test suite.
+- **macOS and Windows.** CI compiles the workspace there but runs no tests, and the app has not been tried on either system. Tests run on Linux only.
+
+The application and command line are built from source; this repository has no installers or packaged releases.
+
+## What works
+
+- Terrain brushes: raise, lower, smooth, flatten and eraser.
+- Rivers, lakes, forests and programmable scatter brushes.
+- Roads and footpaths with junctions, bridges and roundabouts; the lines can be edited afterwards.
+- A library of low-poly assets (buildings, vegetation, street furniture, vehicles, rocks, foundations), with import of your own. The format is described in [docs/asset-format.md](docs/asset-format.md).
+- Player View: walk or fly on the map.
+- Undo and redo, `.atlas` project files, and recovery of unsaved work.
+- Export to Unity, Unreal Engine and glTF, from the command line or by an agent. The window has no export button yet.
+- Agent access over MCP, and a Chat tab inside the window.
+- Interface in English and Italian.
+
+## Build and run
+
+You need:
+
+- Rust 1.95 or newer (edition 2024), for example from [rustup](https://rustup.rs).
+- A network connection for the first build: several dependencies are fetched from Git repositories.
+
+Build the whole workspace, so that the command-line tool ends up next to the app (the Chat tab needs it):
 
 ```sh
-cargo run --release -p atlascraft-app
+cargo build --release
+./target/release/atlascraft-app
 ```
 
-On Linux the app loads the xkbcommon, Wayland or X11, and Vulkan or OpenGL libraries at run time.
+On Windows the programs are `target\release\atlascraft-app.exe` and `target\release\atlascraft-cli.exe`.
 
-The app starts with an empty map: draw with the left button and it becomes an island in the sea.
+On Linux, the app loads the xkbcommon, Wayland or X11, and Vulkan or OpenGL libraries at run time. File dialogs need a desktop portal (`xdg-desktop-portal` with a backend) or `zenity`.
+
+The built-in assets are the folder `assets/library`, searched for beside the program and in the folders above it. If you move the programs elsewhere, take the folder along or point the `ATLASCRAFT_LIBRARY` environment variable at it.
+
+Options of the app:
+
+| Option | Effect |
+|---|---|
+| `--demo` | Start with generated hills instead of an empty map |
+| `--lang en` or `--lang it` | Interface language (default: the system's) |
+| `--screenshot <file.png>` | Save a picture of the window and exit |
+
+For development: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`. Rules for contributors and agents are in [AGENTS.md](AGENTS.md).
+
+## Controls
+
+The map starts empty, which is all sea. Draw with the left button to raise an island.
+
+In the tables, Ctrl means Cmd on macOS, except for flying down in Player View.
+
+### Camera and files
 
 | Action | Input |
 |---|---|
-| Raise, lower, smooth, flatten, eraser | `1` to `5` |
-| Brush smaller, larger | `[`, `]` |
-| Move, zoom, orbit | `WASD`, wheel, middle drag or Shift + drag |
-| Undo, redo | Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y |
+| Move over the map | `W` `A` `S` `D` |
+| Zoom | Mouse wheel |
+| Orbit | Middle drag, or Shift + left drag |
+| Undo | Ctrl+Z |
+| Redo | Ctrl+Shift+Z or Ctrl+Y |
 | New, open, save, save as | Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S |
 
-Player View puts you on the map, 1.8 m tall, where objects are solid. Enter and leave it with Tab or the eye button above the tools; the map cannot be edited while inside.
+### Tools
 
-| Action in Player View | Input |
+| Tool | Key |
 |---|---|
-| Look around | mouse (Esc releases it, a click takes it back) |
-| Move, run | `WASD`, Shift |
+| Select | `V` |
+| Raise, lower, smooth, flatten | `1`, `2`, `3`, `4` |
+| Eraser | `5` |
+| River, lake, forest | `6`, `7`, `8` |
+| Road, path | `9`, `0` |
+| Programmable brush | `B` |
+
+`[` and `]` make the tool in hand smaller or larger: brush size, river width, lake water level, lanes of a road, width of a path, or radius of a forest or brush stroke.
+
+### Drawing water, roads and vegetation
+
+| Action | Input |
+|---|---|
+| Draw a river, road or path | Click points, or drag a line (rivers go from source to mouth) |
+| Finish the line | Enter, double-click or right-click |
+| Take back the last point | Backspace |
+| Cancel | Esc |
+| Fill a lake | Click inside a closed basin |
+| Paint a forest or brush | Drag, release to confirm |
+
+### Editing roads
+
+| Action | Input |
+|---|---|
+| Reshape (Road, Path or Select tool) | Click a road, then drag its points or its line |
+| Add a point | Click the selected line |
+| Delete the selected point or stretch | Delete |
+| Sharp corner or smooth curve at the selected point | `C` |
+| Start a new road on an existing one | Ctrl+click |
+| Switch the Road tool to roundabouts and back | `O` |
+| Size a new roundabout | Mouse wheel over the junction, or `[` and `]` |
+| Place a roundabout, or select one | Click the junction |
+| Remove the selected roundabout | Delete |
+
+### Objects
+
+Drag an asset from the **Assets** tab onto the map. With **Adapt terrain** on, the ground under it is levelled or cut, and restored if the object is moved or deleted. With the Select tool, click an object to pick it and drag to move it.
+
+| Action | Input |
+|---|---|
+| Turn by 90 degrees | `R` |
+| Turn freely | Shift+R, then the wheel; click or Shift+R confirms |
+| Cancel a drag or a turn, deselect | Esc |
+| Delete | Delete |
+
+**Import asset** in the Assets tab adds an asset folder (`model.glb` and `asset.json`). An imported asset is available until the program closes; once placed, it is stored inside the project.
+
+### Player View
+
+Press Tab, or the eye button above the tools, to stand on the map. Objects are solid and the map cannot be edited from inside. Tab leaves.
+
+| Action | Input |
+|---|---|
+| Look around | Mouse (Esc releases it, a click takes it back) |
+| Move | `W` `A` `S` `D` |
+| Run | Shift |
 | Jump | Space |
 | Switch between walking and flying | Space twice |
-| Climb, descend while flying | Space, Ctrl |
+| Climb and descend while flying | Space, Ctrl |
 
-The **Assets** tab lists the library with a search field. Drag an asset onto the map to place it; with **Adapt terrain** on, the ground shows how it will change while you drag. The select tool picks and moves placed objects.
+Unsaved work is copied to a recovery folder every 30 seconds and offered again after a crash.
 
-| Action on objects | Input |
-|---|---|
-| Select tool | `V` |
-| Turn by 90 degrees | `R` |
-| Turn freely | Shift+R, then the wheel (click or Shift+R confirms) |
-| Cancel a drag or a turn, deselect | Esc |
-| Delete | Del |
-| Reshape a road or path (Road, Path or Select tool) | Click it, then drag its points or its line; click the selected line to add a point |
-| Sharp corner or smooth curve at the selected road point | `C` |
-| Start a new road on an existing one | Ctrl+click |
+## Working with an agent
 
-Unsaved work is copied to a recovery folder every 30 seconds and offered again after a crash. On Linux the file dialogs need a desktop portal or `zenity`.
+### Chat tab
 
-`--demo` starts with generated hills. `--lang en|it` picks the interface language and `--screenshot <file.png>` saves a picture of the window and exits.
+The Chat tab drives an agent CLI that you have installed and signed in to yourself: **Claude Code**, **Codex** or **opencode**. AtlasCraft does not ask for, read or store your credentials. Use of the model is subject to that provider's account and terms.
 
-## AI agents
+1. Install one of the CLIs so that `claude`, `codex` or `opencode` can be found on `PATH`.
+2. Choose it as **Provider**. If it is not signed in, **Connect** opens its sign-in in a terminal. This works with common Linux terminal programs; on macOS and Windows, run the command shown in the panel yourself.
+3. Press **Allow agents** and write your message. The CLI's permission requests appear in the chat for you to allow or deny, and **Stop** interrupts the answer.
 
-`atlascraft-cli mcp` serves the map tools to an agent over MCP. Point your MCP client at it with the folders it may use:
+The agent reaches the map through `atlascraft-cli mcp`, which has to be next to the app or on `PATH`. Files it reads or writes through the map tools are limited to the chat's own folder inside the application data directory. Turning agents off ends the chat session.
+
+### Your own MCP client
+
+`atlascraft-cli mcp` serves the map tools over MCP on standard input and output. Configure your client to start it with the folders it may use (both kinds are required):
 
 ```sh
 atlascraft-cli mcp --automation-read-root <folder> --automation-write-root <folder>
 ```
 
-To let the agent work on the map you have open, turn on **Allow agents** in the window (off by default, remembered). Changes then appear at once; each batch is one undo step, and a bar offers **Keep** or **Revert**. A change of your own keeps what the agent did before it. The agent can only undo its own changes and cannot discard your unsaved work. The app listens on the local machine only, with a new token each time, in a file only you can read.
+Agents can create, open and save maps, paint terrain, place and import assets, build water, vegetation and roads, export, and look at the result (`render_top`, `render_view`, and `camera_view` for what you see in the window).
 
-Without an open window that allows agents, or with `--headless`, the agent works on a map of its own.
+To let the agent work on the map you have open, turn on **Allow agents** in the window. It is off by default and remembered. Changes appear at once, each batch is one undo step, and a bar offers **Keep** or **Revert**. The agent can undo only its own latest changes and cannot discard your unsaved work. The app listens on the local machine only, with a new token each time, kept in a file only you can read.
 
-### Objects
+Without a window that allows agents, or with `--headless`, the agent works on a map of its own.
 
-Agents place houses, trees, cars and other assets with `asset_list` and `object_place`, `object_move`, `object_rotate`, `object_delete` and `object_list`, alone or inside `batch`. Changes an object makes to the ground are undone when it is moved or deleted. New assets follow [docs/asset-format.md](docs/asset-format.md) (`asset_guide`) and are added with `asset_import`; a project embeds the assets it uses. The built-in library is `assets/library`, found beside the program or above it; `--library <dir>` or `ATLASCRAFT_LIBRARY` override it.
-### Water, forests and programmable brushes
+## Command line
 
-`river_add` carves a river along a line, with water that never runs uphill, and `lake_add` fills a closed basin; both are rules over the painted ground, so deleting them restores it. `brush_paint` scatters assets along a stroke with a preset: the built-in forests or one saved with `brush_preset_create`. `scatter_erase` removes what was painted. The desktop viewport does not draw water or painted instances yet; `render_top`, `render_view` and the exports do.
-
-### Roads
-
-`road_draw` adds roads and footpaths to one network, with junctions where they meet. `road_edit` changes nodes and segments, `roundabout` turns a junction into a roundabout, `road_settings` sets the slope limit, sidewalk width and driving side, and `road_list` reports the network and what could not be done as asked. The ground is cut and filled around roads without changing what was painted, water is crossed on bridges, and Player View walks over them. The desktop window shows roads and bridges but has no road tool yet.
+`atlascraft-cli run` applies a JSON script of editing commands to a project without opening a window. See `atlascraft-cli run --help`.
 
 ## Export
 
 ```sh
-atlascraft-cli export unity|unreal|glb --project <map.atlas> --output <folder>
+atlascraft-cli export unity --project <map.atlas> --output <folder>
+atlascraft-cli export unreal --project <map.atlas> --output <folder>
+atlascraft-cli export glb --project <map.atlas> --output <folder>
 ```
 
-Agents use the `map_export` tool, which writes only inside the write roots. `unity` writes RAW16 terrain tiles, splatmaps, models and a C# editor importer (it needs the glTFast package); `unreal` writes a Landscape heightmap, weightmaps, models and a Python editor script (the Landscape itself is created by hand); `glb` writes the whole map as one file. Each engine export has a `README.txt` with the steps. The importers have not yet been run in either engine.
+A folder that is not empty is refused unless you pass `--overwrite`. Agents use the `map_export` tool, which writes only inside the write roots.
+
+| Target | Output |
+|---|---|
+| `unity` | RAW16 terrain tiles, splatmaps, GLB models and a C# editor importer. Needs the glTFast package. `--tile-size` sets the largest tile. |
+| `unreal` | Landscape heightmap, weightmaps, GLB models and a Python editor script. You create the Landscape by hand. |
+| `glb` | The whole map as one `map.glb`. |
+
+The Unity and Unreal exports include a `README.txt` with the import steps. As said above, neither importer has been run in its engine yet, so expect to have to fix things.
 
 ## License
 
