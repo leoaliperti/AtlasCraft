@@ -1,9 +1,10 @@
-//! Draws the terrain, the placed objects, the painted instances, the water, the ground grid and
-//! the brush outline into an offscreen texture.
+//! Draws the terrain, the roads, the placed objects, the painted instances, the water, the ground
+//! grid and the brush outline into an offscreen texture.
 //! Nothing is drawn until the owner asks for it, so an idle viewport costs no GPU time.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use atlascraft_core::road_model::mesh::Meshes;
 use atlascraft_core::water::Quad;
 use atlascraft_core::{ChunkKey, Scattered, Terrain};
 use glam::Vec3;
@@ -13,6 +14,7 @@ use crate::Camera;
 use crate::camera::may_see;
 use crate::mesh::{Vertex, chunk_mesh};
 use crate::objects::{self, Instance, Objects};
+use crate::roads::{self, Roads};
 use crate::scatter::{self, Scatter};
 use crate::water::{self, Water};
 
@@ -68,6 +70,8 @@ pub struct Viewport {
     object_pipeline: wgpu::RenderPipeline,
     water_pipeline: wgpu::RenderPipeline,
     scatter_pipeline: wgpu::RenderPipeline,
+    road_pipeline: wgpu::RenderPipeline,
+    roads: Roads,
     water: Water,
     scatter: Scatter,
     ghost_pipeline: wgpu::RenderPipeline,
@@ -212,6 +216,14 @@ impl Viewport {
             None,
             true,
         );
+        let road_pipeline = pipeline(
+            "roads",
+            "road_vertex",
+            "road_fragment",
+            &[Some(roads::layout())],
+            None,
+            true,
+        );
         // Writes depth so that only the front of the ghost shows.
         let ghost_pipeline = pipeline(
             "ghost",
@@ -229,6 +241,8 @@ impl Viewport {
             object_pipeline,
             water_pipeline,
             scatter_pipeline,
+            road_pipeline,
+            roads: Roads::default(),
             water: Water::default(),
             scatter: Scatter::default(),
             ghost_pipeline,
@@ -245,6 +259,11 @@ impl Viewport {
         self.water.set(device, chunk, quads);
     }
 
+    /// Puts `meshes` in place of the roads and bridges of a chunk; none removes them.
+    pub fn set_roads(&mut self, device: &wgpu::Device, chunk: ChunkKey, meshes: Option<&Meshes>) {
+        self.roads.set(device, chunk, meshes);
+    }
+
     /// Puts `instances` in place of the painted instances of a square of the map.
     pub fn set_scatter(
         &mut self,
@@ -255,10 +274,11 @@ impl Viewport {
         self.scatter.set(device, square, instances);
     }
 
-    /// Uploads a whole map in place of the previous one. Its water and painted instances are
-    /// dropped; set them again.
+    /// Uploads a whole map in place of the previous one. Its roads, water and painted
+    /// instances are dropped; set them again.
     pub fn load(&mut self, device: &wgpu::Device, terrain: &Terrain) {
         self.chunks.clear();
+        self.roads.clear();
         self.water.clear();
         self.scatter.clear();
         let keys = terrain.chunks().map(|(key, _)| key).collect();
@@ -438,6 +458,8 @@ impl Viewport {
                 pass.set_index_buffer(chunk.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..chunk.index_count, 0, 0..1);
             }
+            pass.set_pipeline(&self.road_pipeline);
+            self.roads.draw(&mut pass, view_projection);
             pass.set_pipeline(&self.object_pipeline);
             self.objects.draw_solid(&mut pass);
             pass.set_pipeline(&self.scatter_pipeline);

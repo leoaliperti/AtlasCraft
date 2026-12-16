@@ -790,6 +790,7 @@ impl MapView {
             let terrain = preview.as_ref().map_or(drawn.terrain(), |p| &p.terrain);
             self.viewport.update(device, terrain, &stale);
             upload_water(&mut self.viewport, device, drawn, &stale);
+            upload_roads(&mut self.viewport, device, drawn, &stale);
         }
         self.previewed = next;
 
@@ -857,6 +858,8 @@ impl MapView {
             let document = session.document();
             let wet = document.water().chunks().map(|(key, _)| key).collect();
             upload_water(&mut self.viewport, device, document, &wet);
+            let paved = document.road_chunks().map(|(key, _)| key).collect();
+            upload_roads(&mut self.viewport, device, document, &paved);
             let squares = document.instance_squares().collect();
             upload_scatter(&mut self.viewport, device, document, &squares);
             self.camera = start_camera(self.viewport.bounds());
@@ -865,11 +868,16 @@ impl MapView {
             self.drawing.cancel();
             self.preview.clear();
             self.previewed.clear();
-        } else if !stale.chunks.is_empty() || stale.objects || !stale.squares.is_empty() {
+        } else if !stale.chunks.is_empty()
+            || !stale.road_chunks.is_empty()
+            || stale.objects
+            || !stale.squares.is_empty()
+        {
             let document = session.document();
             self.viewport
                 .update(device, session.terrain(), &stale.chunks);
             upload_water(&mut self.viewport, device, document, &stale.chunks);
+            upload_roads(&mut self.viewport, device, document, &stale.road_chunks);
             // Instances rest on the ground and give way to water, so theirs follow both.
             let side = f64::from(document.terrain().cell_size()) * f64::from(CHUNK_SAMPLES);
             let chunk = |square: i32| (f64::from(square) * SQUARE_SIZE / side).floor() as i32;
@@ -1144,6 +1152,17 @@ fn upload_water(
 ) {
     for &key in chunks {
         viewport.set_water(device, key, &document.chunk_water_quads(key));
+    }
+}
+
+fn upload_roads(
+    viewport: &mut Viewport,
+    device: &wgpu::Device,
+    document: &Document,
+    chunks: &BTreeSet<ChunkKey>,
+) {
+    for &key in chunks {
+        viewport.set_roads(device, key, document.road_chunk_mesh(key));
     }
 }
 

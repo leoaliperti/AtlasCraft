@@ -69,7 +69,7 @@ Agents place houses, trees, cars and other assets with `asset_list` and `object_
 
 ### Roads
 
-`road_draw` adds roads and footpaths to one network, with junctions where they meet. `road_edit` changes nodes and segments, `roundabout` turns a junction into a roundabout, `road_settings` sets the slope limit, sidewalk width and driving side, and `road_list` reports the network and what could not be done as asked. The ground is cut and filled around roads without changing what was painted, water is crossed on bridges, and Player View walks over them. The desktop window has no road tool and does not draw roads yet; `render_top`, `render_view` and the exports do.
+`road_draw` adds roads and footpaths to one network, with junctions where they meet. `road_edit` changes nodes and segments, `roundabout` turns a junction into a roundabout, `road_settings` sets the slope limit, sidewalk width and driving side, and `road_list` reports the network and what could not be done as asked. The ground is cut and filled around roads without changing what was painted, water is crossed on bridges, and Player View walks over them. The desktop window shows roads and bridges but has no road tool yet.
 
 ## Export
 

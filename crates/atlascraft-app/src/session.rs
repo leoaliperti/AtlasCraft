@@ -17,6 +17,8 @@ pub struct Stale {
     /// Objects were added, altered, removed or stand at another height.
     pub objects: bool,
     pub chunks: BTreeSet<ChunkKey>,
+    /// Chunks whose road and bridge meshes changed.
+    pub road_chunks: BTreeSet<ChunkKey>,
     /// Squares whose painted instances may show differently.
     pub squares: BTreeSet<(i32, i32)>,
 }
@@ -88,6 +90,7 @@ impl Session {
                 everything: true,
                 objects: true,
                 chunks: BTreeSet::new(),
+                road_chunks: BTreeSet::new(),
                 squares: BTreeSet::new(),
             },
             agent: false,
@@ -223,6 +226,7 @@ impl Session {
             _ => {}
         }
         self.stale.chunks.extend(changes.remesh.iter().copied());
+        self.stale.road_chunks.extend(&changes.road_chunks);
         self.stale.objects |= !changes.objects.is_empty();
         self.stale.squares.extend(changes.squares.iter().copied());
         Ok(changes)
@@ -498,6 +502,31 @@ mod tests {
         assert!(session.undo().is_ok());
         assert_eq!(session.document().rivers().count(), 1);
         assert_eq!(session.document().instance_count(), planted);
+    }
+
+    #[test]
+    fn roads_are_redrawn_after_drawing_undo_and_redo() {
+        let mut session = Session::new(atlascraft_core::demo::document(64, 3));
+        session.take_stale();
+        let road = Command::RoadDraw(atlascraft_core::RoadDraw {
+            points: vec![[8.0, 32.0], [56.0, 32.0]],
+            forward: 1,
+            backward: 1,
+            path_width: None,
+            level: 0,
+            smoothing: None,
+            min_radius: 15.0,
+            snap: 4.0,
+            sidewalk_left: Default::default(),
+            sidewalk_right: Default::default(),
+        });
+        assert!(session.edit(&road).is_ok());
+        let drawn = session.take_stale().road_chunks;
+        assert!(!drawn.is_empty());
+        assert!(session.undo().is_ok());
+        assert_eq!(session.take_stale().road_chunks, drawn);
+        assert!(session.redo().is_ok());
+        assert_eq!(session.take_stale().road_chunks, drawn);
     }
 
     #[test]

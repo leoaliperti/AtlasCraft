@@ -187,6 +187,22 @@ fn scatter_vertex(
     return Model(frame.view_projection * vec4<f32>(world, 1.0), facing, world, color, vec4<f32>(0.0));
 }
 
+@vertex
+fn road_vertex(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+) -> Model {
+    return Model(frame.view_projection * vec4<f32>(position, 1.0), normal, position, color, vec4<f32>(0.0));
+}
+
+// Roads lie on the ground, so the brush outline shows on them too.
+@fragment
+fn road_fragment(in: Model) -> @location(0) vec4<f32> {
+    let color = mix(model_color(in), BRUSH_COLOR, brush_line(in.world.xz));
+    return vec4<f32>(color, 1.0);
+}
+
 // The smallest rotation that takes +Y to `up`, which never points downwards.
 fn tilt(v: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
     let axis = vec3<f32>(up.z, 0.0, -up.x);

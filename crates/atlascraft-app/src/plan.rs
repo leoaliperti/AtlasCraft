@@ -12,7 +12,7 @@ const MAX_GHOSTS: usize = 4_000;
 pub struct Plan {
     /// The map as it would be.
     pub document: Document,
-    /// Chunks whose ground or water would differ.
+    /// Chunks whose ground, water or roads would differ.
     pub chunks: BTreeSet<ChunkKey>,
     /// The instances and objects that would be added.
     pub ghosts: Vec<Instance>,
@@ -36,6 +36,7 @@ impl Plan {
         for command in commands {
             let changes = after.execute(command)?;
             chunks.extend(changes.remesh);
+            chunks.extend(changes.road_chunks);
             squares.extend(changes.squares);
             painted = changes.painted.or(painted);
         }

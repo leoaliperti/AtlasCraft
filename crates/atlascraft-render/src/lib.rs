@@ -3,6 +3,7 @@
 pub mod camera;
 pub mod mesh;
 pub mod objects;
+mod roads;
 mod scatter;
 pub mod viewport;
 mod water;
