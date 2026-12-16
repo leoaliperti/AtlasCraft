@@ -2,23 +2,34 @@
 //! the commands that drawing stands for. Nothing changes the map until it is confirmed; until
 //! then the same commands are tried on a copy of the map to show their result.
 
+use atlascraft_core::road_model::graph::RoadError;
 use atlascraft_core::scatter::{DENSITY_RANGE, builtin_presets};
 use atlascraft_core::{Command, CommandError, Document, Preset, water::LakeProblem};
 
 use crate::i18n::Translator;
+use crate::way;
 
-/// Distance in metres under which a second click ends a river.
+/// Distance in metres under which a second click ends a river or road.
 const FINISH_DISTANCE: f64 = 1.5;
 /// Longest name a preset may have.
 const NAME_LENGTH: usize = 64;
 
-/// The tools that draw water or scatter instances.
+/// The tools that draw water or roads, or scatter instances.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     River,
     Lake,
     Forest,
     Brush,
+    Road,
+    Path,
+}
+
+impl Kind {
+    /// Whether it draws a line that is confirmed: a river, road or path.
+    pub fn is_line(self) -> bool {
+        matches!(self, Self::River | Self::Road | Self::Path)
+    }
 }
 
 /// The settings of these tools in the options bar.
@@ -35,6 +46,7 @@ pub struct Settings {
     pub density: f64,
     /// The preset of the programmable brush.
     pub preset: String,
+    pub way: way::Settings,
 }
 
 impl Default for Settings {
@@ -49,6 +61,7 @@ impl Default for Settings {
             preset: forest.clone(),
             forest,
             density,
+            way: way::Settings::default(),
         }
     }
 }
@@ -96,6 +109,13 @@ pub fn explain(translator: &Translator, error: &CommandError) -> String {
             t("Too much at once: use a smaller radius, a shorter stroke or a lower density")
         }
         CommandError::TooManyInstances => t("The map cannot hold more painted instances"),
+        CommandError::RoadPoints => t("The road is too short"),
+        CommandError::PointCount => t("The line has too many points"),
+        CommandError::Road(RoadError::ArmsTooClose) => {
+            t("Two roads would leave a junction almost on top of each other")
+        }
+        CommandError::Road(RoadError::Limit(_)) => t("The map cannot hold more roads"),
+        CommandError::Road(error) => format!("{}: {error}", t("The road cannot be built")),
         _ => error.to_string(),
     }
 }
@@ -216,17 +236,17 @@ impl Drawing {
         }
     }
 
-    /// The button came up. Returns true when what is drawn should now be applied: for a river
+    /// The button came up. Returns true when what is drawn should now be applied: for a line
     /// after a drag or a second click on its last point, for the others at once.
     pub fn release(&mut self, kind: Kind, settings: &Settings) -> bool {
         if !std::mem::take(&mut self.pressed) {
             return false;
         }
-        if kind != Kind::River {
+        if !kind.is_line() {
             return true;
         }
         if self.dragged {
-            let line = simplify(&self.freehand, tolerance(settings));
+            let line = shaped(kind, settings, &self.freehand);
             self.freehand.clear();
             self.dragged = false;
             // A line dragged after clicked points goes on from them and waits to be confirmed.
@@ -249,11 +269,11 @@ impl Drawing {
         false
     }
 
-    /// The line of the river as drawn so far, up to the pointer at `hover`.
-    pub fn line(&self, settings: &Settings, hover: Option<[f64; 2]>) -> Vec<[f64; 2]> {
+    /// The line of the river or road as drawn so far, up to the pointer at `hover`.
+    pub fn line(&self, kind: Kind, settings: &Settings, hover: Option<[f64; 2]>) -> Vec<[f64; 2]> {
         let mut line = self.clicked.clone();
         if self.pressed && self.dragged {
-            line.extend(simplify(&self.freehand, tolerance(settings)));
+            line.extend(shaped(kind, settings, &self.freehand));
         } else if !self.clicked.is_empty()
             && let Some(at) = hover
             && line
@@ -276,7 +296,7 @@ impl Drawing {
     ) -> Vec<Command> {
         match kind {
             Kind::River => {
-                let points = self.line(settings, hover);
+                let points = self.line(kind, settings, hover);
                 if points.len() < 2 {
                     return Vec::new();
                 }
@@ -285,6 +305,13 @@ impl Drawing {
                     width: settings.river_width,
                     depth: settings.river_depth,
                 }]
+            }
+            Kind::Road | Kind::Path => {
+                let points = self.line(kind, settings, hover);
+                if points.len() < 2 {
+                    return Vec::new();
+                }
+                vec![way::command(kind, &settings.way, points)]
             }
             Kind::Lake => {
                 let point = self.freehand.first().copied().filter(|_| self.pressed);
@@ -339,8 +366,13 @@ impl Drawing {
     }
 }
 
-fn tolerance(settings: &Settings) -> f64 {
-    (settings.river_width / 4.0).max(1.5)
+/// A freehand line as the tool keeps it.
+fn shaped(kind: Kind, settings: &Settings, freehand: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    if kind == Kind::River {
+        simplify(freehand, (settings.river_width / 4.0).max(1.5))
+    } else {
+        way::clean(kind, &settings.way, freehand)
+    }
 }
 
 #[cfg(test)]
@@ -360,9 +392,17 @@ mod tests {
         let mut drawing = Drawing::default();
         assert!(!click(&mut drawing, Kind::River, [0.0, 0.0]));
         assert!(!click(&mut drawing, Kind::River, [30.0, 0.0]));
-        assert_eq!(drawing.line(&settings, Some([30.0, 20.0])).len(), 3);
+        assert_eq!(
+            drawing
+                .line(Kind::River, &settings, Some([30.0, 20.0]))
+                .len(),
+            3
+        );
         assert!(click(&mut drawing, Kind::River, [30.5, 0.0]));
-        assert_eq!(drawing.line(&settings, None), [[0.0, 0.0], [30.0, 0.0]]);
+        assert_eq!(
+            drawing.line(Kind::River, &settings, None),
+            [[0.0, 0.0], [30.0, 0.0]]
+        );
 
         drawing.applied();
         drawing.press([0.0, 0.0]);
@@ -375,7 +415,7 @@ mod tests {
             );
         }
         assert!(drawing.release(Kind::River, &settings));
-        let line = drawing.line(&settings, None);
+        let line = drawing.line(Kind::River, &settings, None);
         assert!((3..6).contains(&line.len()), "{line:?}");
         assert_eq!(line.first(), Some(&[0.0, 0.0]));
         assert_eq!(line.last(), Some(&[60.0, 30.3]));

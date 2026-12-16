@@ -154,3 +154,23 @@
 	The eraser removes	La gomma rimuove
 	rivers	fiumi
 	lakes	laghi
+	Click points or drag a line; Enter, double-click or right-click makes the road, Backspace takes a point back, Esc cancels	Clicca i punti o trascina una linea; Invio, doppio clic o clic destro crea la strada, Backspace toglie un punto, Esc annulla
+	Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels	Clicca i punti o trascina una linea; Invio, doppio clic o clic destro crea il sentiero, Backspace toglie un punto, Esc annulla
+	Lanes	Corsie
+	One-way	Senso unico
+	Sidewalks	Marciapiedi
+	Map sidewalk	Marciapiede mappa
+	Map max slope	Pendenza max mappa
+	Smoothing	Levigatura
+	Could not change the road settings	Impossibile cambiare le impostazioni delle strade
+	The road is too short	La strada è troppo corta
+	The line has too many points	La linea ha troppi punti
+	Two roads would leave a junction almost on top of each other	Due strade uscirebbero dall’incrocio quasi una sopra l’altra
+	The map cannot hold more roads	La mappa non può contenere altre strade
+	The road cannot be built	Non è possibile costruire la strada
+	A road is steeper than the limit	Una strada supera la pendenza massima
+	A footpath stands above the ground, which paths do not fill	Un sentiero resta sopra il terreno: i sentieri non fanno riporti
+	A roundabout is drawn as a plain junction	Una rotonda è disegnata come incrocio semplice
+	Roads are too cramped here for proper corners	Qui le strade sono troppo strette per angoli regolari
+	A stretch is too short for the junctions at its ends	Un tratto è troppo corto per gli incroci alle estremità
+	Part of a bridge has no room for a pillar	Parte di un ponte non ha spazio per un pilastro

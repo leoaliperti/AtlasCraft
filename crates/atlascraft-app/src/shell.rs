@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use atlascraft_core::{CommandError, Document, Library, Mode, Shape, demo};
+use atlascraft_core::road_model::graph::{PATH_WIDTHS, SIDEWALK_WIDTHS};
+use atlascraft_core::{Command, CommandError, Document, Library, Mode, Shape, demo};
 use craft::behavior::IconId;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
@@ -78,8 +79,8 @@ pub const TOOLS: [Tool; 12] = [
     tool("River", "spline", draws(Kind::River, Key::Num6)),
     tool("Lake", "droplet", draws(Kind::Lake, Key::Num7)),
     tool("Forest", "sparkles", draws(Kind::Forest, Key::Num8)),
-    tool("Road", "route_straight", None),
-    tool("Path", "route_curved", None),
+    tool("Road", "route_straight", draws(Kind::Road, Key::Num9)),
+    tool("Path", "route_curved", draws(Kind::Path, Key::Num0)),
     tool("Eraser", "eraser", paint(Mode::Erase, Key::Num5)),
     tool("Programmable brush", "brush", draws(Kind::Brush, Key::B)),
 ];
@@ -431,6 +432,7 @@ impl Shell {
             Some(Kind::Lake) => {
                 settings.lake_level = (settings.lake_level + 0.5 * sign).clamp(-20.0, 200.0);
             }
+            Some(kind @ (Kind::Road | Kind::Path)) => settings.way.resize(kind, sign),
             Some(Kind::Forest | Kind::Brush) => {
                 settings.radius = (settings.radius + 2.0 * sign).clamp(1.0, 256.0);
             }
@@ -553,6 +555,18 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
     let drawing = shell.drawing.filter(|_| !shell.selecting);
     let placing = shell.selecting || (drawing.is_none() && shell.side_tab == SideTab::Assets);
     let presets = nature::presets(shell.session.document());
+    let network = shell.session.document().road_network();
+    let map_sidewalk = network.default_sidewalk();
+    let map_slope = network.max_slope().map_or(0.0, |slope| slope * 100.0);
+    let ways = [
+        "Lanes",
+        "One-way",
+        "Sidewalks",
+        "Map sidewalk",
+        "Map max slope",
+        "Smoothing",
+    ]
+    .map(|key| t.t(key).to_owned());
     // A preset that was deleted or undone cannot stay in hand.
     if !presets.iter().any(|p| p.name == shell.settings.preset) {
         shell.settings.preset.clone_from(&shell.settings.forest);
@@ -623,6 +637,68 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
                     let value = &mut settings.lake_level;
                     number(ui, &level, "m", value, (-20.0, 200.0), 0.5, linear);
                 }
+                Some(Kind::Road) => {
+                    let [
+                        lanes,
+                        one_way,
+                        sidewalks,
+                        sidewalk_width,
+                        max_slope,
+                        smoothing,
+                    ] = &ways;
+                    let way = &mut settings.way;
+                    number(ui, lanes, "", &mut way.lanes, (1.0, 3.0), 1.0, linear);
+                    Switch::new(Bind::bound(&mut way.one_way))
+                        .label(one_way.clone())
+                        .show(ui);
+                    Switch::new(Bind::bound(&mut way.sidewalks))
+                        .label(sidewalks.clone())
+                        .show(ui);
+                    if way.sidewalks {
+                        let range = (*SIDEWALK_WIDTHS.start(), *SIDEWALK_WIDTHS.end());
+                        map_number(
+                            ui,
+                            sidewalk_width,
+                            "m",
+                            &mut way.sidewalk_width,
+                            map_sidewalk,
+                            range,
+                            0.25,
+                        );
+                    }
+                    map_number(
+                        ui,
+                        max_slope,
+                        "%",
+                        &mut way.max_slope,
+                        map_slope,
+                        (0.0, 100.0),
+                        1.0,
+                    );
+                    number(
+                        ui,
+                        smoothing,
+                        "%",
+                        &mut way.smoothing,
+                        (0.0, 100.0),
+                        5.0,
+                        linear,
+                    );
+                }
+                Some(Kind::Path) => {
+                    let way = &mut settings.way;
+                    let range = (*PATH_WIDTHS.start(), *PATH_WIDTHS.end());
+                    number(ui, &width, "m", &mut way.path_width, range, 0.05, linear);
+                    number(
+                        ui,
+                        &ways[5],
+                        "%",
+                        &mut way.smoothing,
+                        (0.0, 100.0),
+                        5.0,
+                        linear,
+                    );
+                }
                 Some(Kind::Forest) => {
                     Text::new(preset.clone()).show(ui);
                     let before = settings.forest.clone();
@@ -676,6 +752,59 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
                 }
             }
         });
+    apply_road_settings(ui, shell);
+}
+
+/// Changes the road settings of the map once the user has let go of their slider.
+fn apply_road_settings(ui: &Ui, shell: &mut Shell) {
+    let way = &mut shell.settings.way;
+    if (way.sidewalk_width.is_none() && way.max_slope.is_none())
+        || ui.input(|i| i.pointer.any_down())
+        || ui.ctx().text_edit_focused()
+    {
+        return;
+    }
+    let network = shell.session.document().road_network();
+    let default_sidewalk = way
+        .sidewalk_width
+        .take()
+        .filter(|&width| (width - network.default_sidewalk()).abs() > 1e-6);
+    let max_slope_percent = way
+        .max_slope
+        .take()
+        .filter(|&percent| (percent - network.max_slope().map_or(0.0, |s| s * 100.0)).abs() > 1e-6);
+    if default_sidewalk.is_none() && max_slope_percent.is_none() {
+        return;
+    }
+    let command = Command::RoadSettings {
+        default_sidewalk,
+        max_slope_percent,
+        traffic: None,
+    };
+    if let Err(error) = shell.session.edit(&command) {
+        let refused = shell.translator.t("Could not change the road settings");
+        let why = nature::explain(&shell.translator, &error);
+        shell.files.message = Some(format!("{refused}: {why}"));
+    }
+    ui.ctx().request_repaint();
+}
+
+/// A slider for a setting of the map: `chosen` holds it while it is being changed.
+fn map_number(
+    ui: &mut Ui,
+    name: &str,
+    unit: &str,
+    chosen: &mut Option<f64>,
+    of_map: f64,
+    range: (f64, f64),
+    step: f64,
+) {
+    let mut value = chosen.unwrap_or(of_map);
+    let before = value;
+    number(ui, name, unit, &mut value, range, step, SliderScale::Linear);
+    if value != before {
+        *chosen = Some(value);
+    }
 }
 
 /// A named slider with a number field.

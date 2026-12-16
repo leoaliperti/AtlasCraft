@@ -16,6 +16,7 @@ mod session;
 mod shell;
 mod thumbnail;
 mod view;
+mod way;
 
 fn main() -> std::process::ExitCode {
     let result = cli::parse(std::env::args().skip(1)).and_then(|command| match command {

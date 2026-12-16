@@ -21,6 +21,7 @@ use crate::place::Editing;
 use crate::plan::Plan;
 use crate::player_view::Visit;
 use crate::session::{Erase, Session};
+use crate::way::Ghost;
 
 /// Radians of orbit per point of pointer movement.
 const ORBIT_SPEED: f32 = 0.006;
@@ -34,6 +35,9 @@ const DRAG_THRESHOLD: f32 = 6.0;
 const TURN_PER_NOTCH: f64 = 5.0;
 /// Shortest time between two previews of a drawing.
 const PLAN_EVERY: Duration = Duration::from_millis(40);
+
+/// Where the roads of a preview are drawn: they come as one mesh of the whole network.
+const PREVIEW_ROADS: ChunkKey = (i32::MAX, i32::MAX);
 
 /// What the interface around the view says about editing.
 #[derive(Clone, Copy)]
@@ -107,6 +111,8 @@ pub struct MapView {
     /// Where the button went down to draw.
     drawn_from: Option<Pos2>,
     preview: Preview,
+    /// The roads on screen are those of a preview.
+    roads_previewed: bool,
     /// Something to tell the user about what was just applied, already translated.
     note: Option<String>,
 }
@@ -117,6 +123,8 @@ struct Preview {
     /// The commands and the map revision the preview was made for.
     of: Option<(Vec<Command>, u64)>,
     plan: Option<Result<Plan, CommandError>>,
+    /// In place of the plan for a road or path.
+    road: Option<Result<Ghost, CommandError>>,
     /// Counts the previews, so that each is uploaded once.
     number: u64,
     /// When the last one was made and how long it took.
@@ -125,7 +133,8 @@ struct Preview {
 
 impl Preview {
     fn clear(&mut self) {
-        if self.plan.take().is_some() {
+        let had = (self.plan.take(), self.road.take());
+        if had.0.is_some() || had.1.is_some() {
             self.number += 1;
         }
         self.of = None;
@@ -149,7 +158,10 @@ impl Preview {
             }
         }
         let start = Instant::now();
-        self.plan = Some(Plan::new(session.document(), &wanted.0));
+        (self.plan, self.road) = match wanted.0.as_slice() {
+            [road @ Command::RoadDraw(_)] => (None, Some(Ghost::new(session.document(), road))),
+            commands => (Some(Plan::new(session.document(), commands)), None),
+        };
         self.made = Some((start, start.elapsed()));
         self.of = Some(wanted);
         self.number += 1;
@@ -180,6 +192,7 @@ impl MapView {
             drawing: Drawing::default(),
             drawn_from: None,
             preview: Preview::default(),
+            roads_previewed: false,
             note: None,
         }
     }
@@ -388,6 +401,12 @@ impl MapView {
             Some(Kind::River) => (settings.river_width / 2.0, 0.0, false),
             Some(Kind::Lake) => (1.0, 0.0, false),
             Some(Kind::Forest | Kind::Brush) => (settings.radius, 0.0, false),
+            // A lane is 3.25 m wide.
+            Some(Kind::Road) => {
+                let lanes = settings.way.lanes * if settings.way.one_way { 1.0 } else { 2.0 };
+                (lanes * 3.25 / 2.0, 0.0, false)
+            }
+            Some(Kind::Path) => (settings.way.path_width / 2.0, 0.0, false),
         };
         let outline = center
             .filter(|_| self.pivot.is_none() && !selecting && !self.editing.is_dragging())
@@ -399,8 +418,8 @@ impl MapView {
             });
         self.draw(ui, rect, outline);
         if let Some(kind) = drawing {
-            if kind == Kind::River {
-                self.draw_line(ui, rect, settings, session, ground.map(snapped));
+            if kind.is_line() {
+                self.draw_line(ui, rect, kind, settings, session, ground.map(snapped));
             }
             let hint = self.drawing_hint(kind, translator);
             show_hint(ui, rect, &hint);
@@ -593,7 +612,7 @@ impl MapView {
                         .drawing
                         .commands(kind, settings, session.document(), None);
                     if self.drawing.release(kind, settings) {
-                        let commands = if kind == Kind::River {
+                        let commands = if kind.is_line() {
                             self.drawing
                                 .commands(kind, settings, session.document(), None)
                         } else {
@@ -607,8 +626,8 @@ impl MapView {
                     button: PointerButton::Secondary,
                     pressed: true,
                     ..
-                } if kind == Kind::River && rect.contains(pos) && response.contains_pointer() => {
-                    result = result.and(self.finish_river(session, options));
+                } if kind.is_line() && rect.contains(pos) && response.contains_pointer() => {
+                    result = result.and(self.finish_line(session, kind, options));
                 }
                 _ => {}
             }
@@ -617,13 +636,13 @@ impl MapView {
         if self.drawing.is_pressed() && !ui.input(|i| i.pointer.primary_down()) {
             self.drawing.cancel();
         }
-        if kind == Kind::River && !ui.ctx().text_edit_focused() {
+        if kind.is_line() && !ui.ctx().text_edit_focused() {
             let pressed = |key| ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
             if pressed(Key::Backspace) {
                 self.drawing.step_back();
             }
             if pressed(Key::Enter) {
-                result = result.and(self.finish_river(session, options));
+                result = result.and(self.finish_line(session, kind, options));
             }
         }
         result
@@ -638,15 +657,16 @@ impl MapView {
         }
     }
 
-    fn finish_river(
+    fn finish_line(
         &mut self,
         session: &mut Session,
+        kind: Kind,
         options: Options<'_>,
     ) -> Result<(), CommandError> {
-        let commands =
-            self.drawing
-                .commands(Kind::River, options.settings, session.document(), None);
-        self.apply(session, Kind::River, commands, options)
+        let commands = self
+            .drawing
+            .commands(kind, options.settings, session.document(), None);
+        self.apply(session, kind, commands, options)
     }
 
     fn apply(
@@ -672,8 +692,8 @@ impl MapView {
                 Ok(())
             }
             Err(error) => {
-                // The points of a river stay, to be put right.
-                if kind != Kind::River {
+                // The points of a river or road stay, to be put right.
+                if !kind.is_line() {
                     self.drawing.cancel();
                 }
                 self.note = Some(format!(
@@ -686,11 +706,12 @@ impl MapView {
         }
     }
 
-    /// The line of the river being drawn, over the picture.
+    /// The line of the river or road being drawn, over the picture.
     fn draw_line(
         &self,
         ui: &Ui,
         rect: Rect,
+        kind: Kind,
         settings: &Settings,
         session: &Session,
         hover: Option<[f64; 2]>,
@@ -710,7 +731,7 @@ impl MapView {
         };
         let points: Vec<Pos2> = self
             .drawing
-            .line(settings, hover)
+            .line(kind, settings, hover)
             .into_iter()
             .filter_map(screen)
             .collect();
@@ -734,6 +755,12 @@ impl MapView {
                 "Click points or drag a line downstream; Enter or double-click makes the river, Backspace takes a point back, Esc cancels",
             ),
             Kind::Lake => t("Click to fill the basin; [ and ] change the water level"),
+            Kind::Road => t(
+                "Click points or drag a line; Enter, double-click or right-click makes the road, Backspace takes a point back, Esc cancels",
+            ),
+            Kind::Path => t(
+                "Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels",
+            ),
             Kind::Forest | Kind::Brush => t("Drag to paint; release to confirm, Esc to cancel"),
         };
         let shows = match &self.preview.plan {
@@ -743,7 +770,11 @@ impl MapView {
                 (None, Some(area)) => Some(format!("{}: {area:.0} m²", t("Lake area"))),
                 _ => None,
             },
-            None => None,
+            None => match &self.preview.road {
+                Some(Err(error)) => Some(explain(translator, error)),
+                Some(Ok(ghost)) => ghost.warning_text(translator),
+                None => None,
+            },
         };
         match shows {
             Some(shows) => format!("{shows}\n{how}"),
@@ -778,21 +809,38 @@ impl MapView {
             None => (None, Ok(())),
         };
         let plan = self.preview.plan.as_ref().and_then(|p| p.as_ref().ok());
+        let road = self.preview.road.as_ref().and_then(|p| p.as_ref().ok());
+        let road = road.map(|ghost| &ghost.preview);
         let device = &self.render_state.device;
         let next = preview
             .as_ref()
             .map(|p| p.changes.remesh.clone())
             .or_else(|| plan.map(|p| p.chunks.clone()))
+            .or_else(|| road.map(|p| p.changes.remesh.clone()))
             .unwrap_or_default();
         let stale: BTreeSet<ChunkKey> = self.previewed.union(&next).copied().collect();
         if !stale.is_empty() {
             let drawn = plan.map_or(document, |p| &p.document);
-            let terrain = preview.as_ref().map_or(drawn.terrain(), |p| &p.terrain);
+            let shown = preview.as_ref().or(road);
+            let terrain = shown.map_or(drawn.terrain(), |p| &p.terrain);
             self.viewport.update(device, terrain, &stale);
             upload_water(&mut self.viewport, device, drawn, &stale);
             upload_roads(&mut self.viewport, device, drawn, &stale);
         }
         self.previewed = next;
+
+        if let Some(meshes) = road.and_then(|p| p.road_meshes.as_ref()) {
+            for (key, _) in document.road_chunks() {
+                self.viewport.set_roads(device, key, None);
+            }
+            self.viewport.set_roads(device, PREVIEW_ROADS, Some(meshes));
+            self.roads_previewed = true;
+        } else if std::mem::take(&mut self.roads_previewed) {
+            let drawn = plan.map_or(document, |p| &p.document);
+            let paved = drawn.road_chunks().map(|(key, _)| key).collect();
+            self.viewport.set_roads(device, PREVIEW_ROADS, None);
+            upload_roads(&mut self.viewport, device, drawn, &paved);
+        }
 
         let ghost_of = preview.as_ref().and_then(|p| p.object.as_ref());
         let hidden = ghost_of.map(|p| p.object.id);
@@ -855,6 +903,8 @@ impl MapView {
         let device = &self.render_state.device;
         if stale.everything {
             self.viewport.load(device, session.terrain());
+            self.viewport.set_roads(device, PREVIEW_ROADS, None);
+            self.roads_previewed = false;
             let document = session.document();
             let wet = document.water().chunks().map(|(key, _)| key).collect();
             upload_water(&mut self.viewport, device, document, &wet);

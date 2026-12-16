@@ -82,6 +82,7 @@ mod tests {
             include_str!("asset_panel.rs"),
             include_str!("brush_panel.rs"),
             include_str!("nature.rs"),
+            include_str!("way.rs"),
         ]
         .into_iter()
         .flat_map(literals);
@@ -120,6 +121,14 @@ mod tests {
                 "Objects",
                 "Click points or drag a line downstream; Enter or double-click makes the river, Backspace takes a point back, Esc cancels",
                 "Click to fill the basin; [ and ] change the water level",
+                "Click points or drag a line; Enter, double-click or right-click makes the road, Backspace takes a point back, Esc cancels",
+                "Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels",
+                "Lanes",
+                "One-way",
+                "Sidewalks",
+                "Map sidewalk",
+                "Map max slope",
+                "Smoothing",
                 "Drag to paint; release to confirm, Esc to cancel",
                 "Lake area",
                 "Items to add",

@@ -995,6 +995,7 @@ impl Document {
                 let built = roads::build(&self.network, &self.carved, &self.water);
                 Arc::new(built.unwrap_or_else(|error| roads::Layer {
                     warnings: vec![RoadWarning {
+                        issue: roads::RoadIssue::Unbuildable,
                         message: format!("the roads cannot be built: {error}"),
                         segment: None,
                         node: None,

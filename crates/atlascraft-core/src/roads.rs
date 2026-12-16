@@ -329,9 +329,25 @@ pub(crate) fn edit(
 pub type Corner = CornerStyle;
 pub type Side = TrafficSide;
 
+/// The kinds of [`RoadWarning`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoadIssue {
+    TooSteep,
+    PathNeedsFill,
+    RoundaboutSkipped,
+    CrampedJunction,
+    ShortSegment,
+    NoPillar,
+    /// The whole network could not be built.
+    Unbuildable,
+}
+
 /// Something about the roads that is not as asked.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RoadWarning {
+    /// Which kind of thing it is, for interfaces that word it themselves.
+    #[serde(skip)]
+    pub issue: RoadIssue,
     pub message: String,
     pub segment: Option<u32>,
     pub node: Option<u32>,
@@ -387,13 +403,15 @@ fn warnings(network: &Network, geometry: &RoadGeometry) -> Vec<RoadWarning> {
             .and_then(|line| line.get(line.len() / 2).copied())
             .map_or([0.0; 2], |p| [p.x, p.z])
     };
-    let segment = |id: SegmentId, message: String| RoadWarning {
+    let segment = |issue, id: SegmentId, message: String| RoadWarning {
+        issue,
         message,
         segment: Some(id.0),
         node: None,
         position: at_segment(id),
     };
-    let node = |id: NodeId, message: String| RoadWarning {
+    let node = |issue, id: NodeId, message: String| RoadWarning {
+        issue,
         message,
         segment: None,
         node: Some(id.0),
@@ -405,6 +423,7 @@ fn warnings(network: &Network, geometry: &RoadGeometry) -> Vec<RoadWarning> {
             grade,
             limit,
         } => segment(
+            RoadIssue::TooSteep,
             id,
             format!(
                 "segment {} is {:.1}% steep, over the {:.1}% limit: its fixed or end heights \
@@ -415,6 +434,7 @@ fn warnings(network: &Network, geometry: &RoadGeometry) -> Vec<RoadWarning> {
             ),
         ),
         ProfileIssue::PathNeedsFill { segment: id, fill } => segment(
+            RoadIssue::PathNeedsFill,
             id,
             format!(
                 "footpath {} stands up to {fill:.1} m above the ground, which paths do not fill",
@@ -424,6 +444,7 @@ fn warnings(network: &Network, geometry: &RoadGeometry) -> Vec<RoadWarning> {
     });
     let others = geometry.warnings.iter().map(|warning| match warning {
         Warning::RoundaboutSkipped { node: id, reason } => node(
+            RoadIssue::RoundaboutSkipped,
             *id,
             format!(
                 "the roundabout at node {} is drawn as a plain junction: {reason}",
@@ -431,6 +452,7 @@ fn warnings(network: &Network, geometry: &RoadGeometry) -> Vec<RoadWarning> {
             ),
         ),
         Warning::SimplifiedJunction(id) => node(
+            RoadIssue::CrampedJunction,
             *id,
             format!(
                 "the roads at node {} are too cramped for proper corners",
@@ -438,6 +460,7 @@ fn warnings(network: &Network, geometry: &RoadGeometry) -> Vec<RoadWarning> {
             ),
         ),
         Warning::CrowdedSegment(id) => segment(
+            RoadIssue::ShortSegment,
             *id,
             format!(
                 "segment {} is too short for the junctions at its ends",
@@ -445,6 +468,7 @@ fn warnings(network: &Network, geometry: &RoadGeometry) -> Vec<RoadWarning> {
             ),
         ),
         Warning::PillarSkipped(id) => segment(
+            RoadIssue::NoPillar,
             *id,
             format!(
                 "part of the bridge of segment {} has no room for a pillar",
