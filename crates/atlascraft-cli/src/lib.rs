@@ -1,10 +1,12 @@
 //! The command line of AtlasCraft (craft-contrib RFC-0018) and its MCP server.
 //!
 //! [`tools`] defines the MCP tools, independently of what runs them. [`Backend`] runs them:
-//! [`session::Session`] does so on its own map without a window. A later live mode can implement
-//! the same trait by forwarding calls to the running app.
+//! [`session::Session`] does so on its own map without a window, and [`live::Live`] sends the calls
+//! to the running app while it allows agents.
 
 pub mod files;
+pub mod link;
+pub mod live;
 pub mod session;
 pub mod tools;
 mod view;
@@ -38,7 +40,9 @@ enum Action {
     ///
     /// Both kinds of root are required, and no file outside them is read or written. Relative
     /// paths in tool calls are resolved against the first write root.
-    Mcp(Roots),
+    ///
+    /// While the AtlasCraft window is open with "Allow agents" on, the tools act on its map.
+    Mcp(McpArgs),
     /// Apply a script of commands to a project.
     ///
     /// The script is a JSON array of commands (or an object with a "commands" array), for example
@@ -56,6 +60,15 @@ struct Roots {
     /// Folder that may be written (repeatable).
     #[arg(long = "automation-write-root", value_name = "DIR")]
     write: Vec<PathBuf>,
+}
+
+#[derive(Args)]
+struct McpArgs {
+    /// Never use the open window; work on a map of this process.
+    #[arg(long)]
+    headless: bool,
+    #[command(flatten)]
+    roots: Roots,
 }
 
 #[derive(Args)]
@@ -135,7 +148,7 @@ pub fn run(
         }
     };
     let result = match cli.command {
-        Action::Mcp(roots) => serve(&roots, input, out),
+        Action::Mcp(args) => serve(&args, input, out),
         Action::Run(args) => apply(&args, out),
     };
     match result {
@@ -148,9 +161,17 @@ pub fn run(
     }
 }
 
-fn serve(roots: &Roots, input: impl BufRead, output: impl Write) -> Result<(), CliError> {
-    let files = Files::confined(&roots.read, &roots.write)?;
-    tools::server(session::Session::new(files)).serve(input, output)?;
+fn serve(args: &McpArgs, input: impl BufRead, output: impl Write) -> Result<(), CliError> {
+    let Roots { read, write } = &args.roots;
+    let session = session::Session::new(Files::confined(read, write)?);
+    // Without a data folder no window can be found either.
+    match link::agents_dir().filter(|_| !args.headless) {
+        Some(dir) => {
+            let live = live::Live::new(dir, read.clone(), write.clone(), session);
+            tools::server(live).serve(input, output)?;
+        }
+        None => tools::server(session).serve(input, output)?,
+    }
     Ok(())
 }
 

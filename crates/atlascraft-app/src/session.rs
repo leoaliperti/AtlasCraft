@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use atlascraft_core::{ChunkKey, Command, CommandError, Document, ProjectError, Terrain};
+use atlascraft_core::{Changes, ChunkKey, Command, CommandError, Document, ProjectError, Terrain};
 
 use crate::brush::Brush;
 
@@ -32,6 +32,15 @@ pub struct Session {
     saved_revision: u64,
     stroke: Option<ActiveStroke>,
     stale: Stale,
+    /// Commands come from an agent.
+    agent: bool,
+    /// One entry per undo step, then per redo step: whether it is an agent change that the user
+    /// has not kept yet. The last entry is the next step to apply.
+    undo_authors: Vec<bool>,
+    redo_authors: Vec<bool>,
+    /// Whether the open group changed anything, and the revision before it.
+    group_changed: bool,
+    group_revision: u64,
 }
 
 impl Session {
@@ -47,14 +56,19 @@ impl Session {
                 everything: true,
                 chunks: BTreeSet::new(),
             },
+            agent: false,
+            undo_authors: Vec::new(),
+            redo_authors: Vec::new(),
+            group_changed: false,
+            group_revision: 0,
         }
     }
 
     /// Opens another map in place of this one.
     pub fn replace(&mut self, document: Document, path: Option<PathBuf>) {
-        let id = self.id + 1;
+        let (id, agent) = (self.id + 1, self.agent);
         *self = Self::new(document);
-        self.id = id;
+        (self.id, self.agent) = (id, agent);
         self.path = path;
     }
 
@@ -90,22 +104,85 @@ impl Session {
     pub fn save_to(&mut self, path: &Path) -> Result<(), ProjectError> {
         self.end_stroke();
         self.document.save(path)?;
-        self.path = Some(path.to_owned());
-        self.saved_revision = self.revision;
+        self.saved(path.to_owned());
         Ok(())
+    }
+
+    /// The map as it is now was written to `path`.
+    pub fn saved(&mut self, path: PathBuf) {
+        self.path = Some(path);
+        self.saved_revision = self.revision;
+    }
+
+    /// Says who the following commands come from.
+    pub fn set_agent(&mut self, agent: bool) {
+        self.agent = agent;
+    }
+
+    /// How many agent changes are on top of the history, waiting to be kept or reverted. A change
+    /// of the user on top of them keeps them.
+    pub fn agent_changes(&self) -> usize {
+        self.undo_authors.iter().rev().take_while(|a| **a).count()
+    }
+
+    pub fn keep_agent_changes(&mut self) {
+        self.undo_authors.fill(false);
+        self.redo_authors.fill(false);
+    }
+
+    /// Takes the pending agent changes back. The user can redo them; an agent cannot.
+    pub fn revert_agent_changes(&mut self) -> Result<(), CommandError> {
+        self.end_stroke();
+        for _ in 0..self.agent_changes() {
+            self.undo()?;
+        }
+        self.redo_authors.fill(false);
+        Ok(())
+    }
+
+    /// An agent may only undo its own changes, and redo what it undid itself.
+    pub fn agent_may_step(&self, command: &Command) -> Result<(), String> {
+        let top = match command {
+            Command::Undo => self.undo_authors.last(),
+            Command::Redo => self.redo_authors.last(),
+            _ => None,
+        };
+        match top {
+            Some(false) => Err(
+                "that change was made or kept by the user; only the user can undo or redo it"
+                    .to_owned(),
+            ),
+            _ => Ok(()),
+        }
     }
 
     pub fn take_stale(&mut self) -> Stale {
         std::mem::take(&mut self.stale)
     }
 
-    fn execute(&mut self, command: &Command) -> Result<(), CommandError> {
+    /// The one path by which the open map changes, for the user and for agents.
+    pub fn execute(&mut self, command: &Command) -> Result<Changes, CommandError> {
         let changes = self.document.execute(command)?;
         if !changes.chunks.is_empty() {
             self.revision += 1;
+            self.group_changed = true;
         }
-        self.stale.chunks.extend(changes.remesh);
-        Ok(())
+        match command {
+            Command::BeginGroup => {
+                (self.group_changed, self.group_revision) = (false, self.revision);
+            }
+            // Every edit of the app comes in a group, which is one undo step if it changed any.
+            Command::EndGroup if self.group_changed => {
+                self.undo_authors.push(self.agent);
+                self.redo_authors.clear();
+            }
+            Command::RollbackGroup => self.revision = self.group_revision,
+            Command::Undo => self.redo_authors.extend(self.undo_authors.pop()),
+            Command::Redo => self.undo_authors.extend(self.redo_authors.pop()),
+            _ => {}
+        }
+        self.stale.chunks.extend(changes.remesh.iter().copied());
+        Ok(changes)
     }
 
     pub fn is_painting(&self) -> bool {
@@ -150,12 +227,12 @@ impl Session {
 
     pub fn undo(&mut self) -> Result<(), CommandError> {
         self.end_stroke();
-        self.execute(&Command::Undo)
+        self.execute(&Command::Undo).map(drop)
     }
 
     pub fn redo(&mut self) -> Result<(), CommandError> {
         self.end_stroke();
-        self.execute(&Command::Redo)
+        self.execute(&Command::Redo).map(drop)
     }
 }
 
@@ -181,6 +258,38 @@ mod tests {
         assert_eq!(session.undo(), Err(CommandError::NothingToUndo));
         assert!(session.redo().is_ok());
         assert!(session.terrain().height_at(40.0, 5.0).is_some());
+    }
+
+    fn agent_edit(session: &mut Session) {
+        session.set_agent(true);
+        drag(session);
+        session.set_agent(false);
+    }
+
+    #[test]
+    fn agent_changes_are_reverted_without_touching_the_users() {
+        let mut session = Session::new(Document::default());
+        drag(&mut session);
+        let users = session.terrain().height_at(20.0, 0.0);
+        assert!(session.agent_may_step(&Command::Undo).is_err());
+        agent_edit(&mut session);
+        agent_edit(&mut session);
+        assert_eq!(session.agent_changes(), 2);
+        assert!(session.undo().is_ok());
+        assert_eq!(session.agent_changes(), 1);
+        assert!(session.redo().is_ok());
+        assert!(session.revert_agent_changes().is_ok());
+        assert_eq!(session.terrain().height_at(20.0, 0.0), users);
+        assert!(session.agent_may_step(&Command::Redo).is_err());
+        assert!(session.redo().is_ok());
+    }
+
+    #[test]
+    fn a_change_of_the_user_keeps_the_agents() {
+        let mut session = Session::new(Document::default());
+        agent_edit(&mut session);
+        drag(&mut session);
+        assert_eq!(session.agent_changes(), 0);
     }
 
     #[test]

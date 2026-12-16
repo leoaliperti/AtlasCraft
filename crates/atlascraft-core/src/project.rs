@@ -111,8 +111,11 @@ impl Document {
 
     /// Reads a project. The history starts empty.
     pub fn load(path: &Path) -> Result<Self, ProjectError> {
-        let mut file = std::fs::File::open(path)?.take(MAX_FILE_BYTES + 1);
-        let mut bytes = Vec::new();
+        let file = std::fs::File::open(path)?;
+        // Reserving the known size stops the buffer doubling past the limit.
+        let length = file.metadata()?.len().min(MAX_FILE_BYTES + 1);
+        let mut file = file.take(MAX_FILE_BYTES + 1);
+        let mut bytes = Vec::with_capacity(length as usize);
         file.read_to_end(&mut bytes)?;
         Self::from_bytes(&bytes)
     }

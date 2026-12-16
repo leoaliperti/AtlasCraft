@@ -21,6 +21,21 @@ const ZOOM_SPEED: f32 = 0.002;
 const PICK_DISTANCE: f32 = 4000.0;
 const START_DISTANCE: f32 = 175.0;
 
+/// What the user sees, for an agent.
+pub struct Seen {
+    pub eye: [f64; 3],
+    /// The point in the middle of the picture.
+    pub target: [f64; 3],
+    pub direction: [f32; 3],
+    /// Vertical field of view in degrees.
+    pub fov_y: f64,
+    pub pixels: [u32; 2],
+    /// `"editor"`, or the way of moving in Player View.
+    pub mode: &'static str,
+    /// The point of the map under the pointer.
+    pub pointer: Option<[f32; 3]>,
+}
+
 /// What the picture on screen was drawn from.
 type Drawn = (Camera, Option<BrushOutline>);
 
@@ -39,6 +54,8 @@ pub struct MapView {
     /// Surface height under the pointer.
     height: Option<f32>,
     draw_ms: f64,
+    /// Size of the picture on screen.
+    pixels: [u32; 2],
     /// Set while in Player View.
     visit: Option<Visit>,
 }
@@ -57,6 +74,7 @@ impl MapView {
             hover: None,
             height: None,
             draw_ms: 0.0,
+            pixels: [1, 1],
             visit: None,
         }
     }
@@ -212,6 +230,10 @@ impl MapView {
         } else if !stale.chunks.is_empty() {
             self.viewport
                 .update(device, session.terrain(), &stale.chunks);
+            // Only an agent changes the map during Player View.
+            if let Some(visit) = &mut self.visit {
+                visit.rest_on(session.terrain());
+            }
         } else {
             return;
         }
@@ -370,6 +392,7 @@ impl MapView {
         } = &self.render_state;
         let pixels = rect.size() * ui.ctx().pixels_per_point();
         let size = [pixels.x.round() as u32, pixels.y.round() as u32];
+        self.pixels = size;
         if let Some(view) = self.viewport.resize(device, size) {
             let mut renderer = renderer.write();
             match self.texture {
@@ -398,6 +421,24 @@ impl MapView {
         if let Some(id) = self.texture {
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
             ui.painter().image(id, rect, uv, egui::Color32::WHITE);
+        }
+    }
+
+    pub fn seen(&self, terrain: &Terrain) -> Seen {
+        let (eye, forward) = (self.camera.eye, self.camera.forward());
+        let target = terrain
+            .pick(eye, forward, PICK_DISTANCE)
+            .filter(|hit| hit.distance(eye) >= 1.0)
+            .unwrap_or_else(|| eye + forward * 100.0);
+        let wide = |v: Vec3| v.to_array().map(f64::from);
+        Seen {
+            eye: wide(eye),
+            target: wide(target),
+            direction: forward.to_array(),
+            fov_y: f64::from(self.camera.fov_y().to_degrees()),
+            pixels: self.pixels,
+            mode: self.visit.as_ref().map_or("editor", |v| v.mode_key()),
+            pointer: self.hover.map(|p| p.to_array()),
         }
     }
 
@@ -440,11 +481,6 @@ impl MapView {
             ),
             format!("{}: {memory}", translator.t("Memory")),
             self.render_state.adapter.get_info().name,
-            format!(
-                "{}: {}",
-                translator.t("Agent"),
-                translator.t("not connected")
-            ),
         ]
     }
 }

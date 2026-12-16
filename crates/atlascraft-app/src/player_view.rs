@@ -43,6 +43,19 @@ impl Visit {
         &self.player
     }
 
+    /// Lifts the character if the ground has risen over its feet.
+    pub fn rest_on(&mut self, terrain: &Terrain) {
+        self.player.rest_on(terrain);
+    }
+
+    /// The way of moving, as told to agents.
+    pub fn mode_key(&self) -> &'static str {
+        match self.player.mode() {
+            Mode::Walk => "walking",
+            Mode::Fly => "flying",
+        }
+    }
+
     pub fn camera(&self) -> Camera {
         Camera::first_person(self.player.eye(), self.player.yaw(), self.player.pitch())
     }

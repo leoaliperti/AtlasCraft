@@ -7,10 +7,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+atlascraft-cli.workspace = true
 atlascraft-core.workspace = true
 atlascraft-player.workspace = true
 atlascraft-render.workspace = true
 craft.workspace = true
+craft-atomic.workspace = true
+craft-control.workspace = true
+serde_json.workspace = true
 eframe.workspace = true
 egui.workspace = true
 glam.workspace = true

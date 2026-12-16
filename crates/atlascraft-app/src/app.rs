@@ -97,7 +97,15 @@ pub fn run(options: Options) -> Result<(), String> {
         let recovery_dir = craft::settings::paths::data_dir(APP_ID)
             .filter(|_| !wants_screenshot)
             .map(|dir| dir.join("Recovery"));
-        let shell = Shell::new(render_state, translator, &cc.egui_ctx, demo, recovery_dir);
+        let agents_dir = atlascraft_cli::link::agents_dir().filter(|_| !wants_screenshot);
+        let shell = Shell::new(
+            render_state,
+            translator,
+            &cc.egui_ctx,
+            demo,
+            recovery_dir,
+            agents_dir,
+        );
         Ok(Box::new(App {
             shell,
             host,
@@ -126,6 +134,7 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
+        self.shell.serve_agents(context);
         embed::logic(context, || {
             if self.shell.may_close() {
                 CloseDecision::Close

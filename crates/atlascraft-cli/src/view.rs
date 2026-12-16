@@ -37,6 +37,23 @@ pub struct ViewArgs {
     height: Option<u32>,
 }
 
+impl ViewArgs {
+    /// A given camera, with the picture brought into the allowed sizes.
+    pub(crate) fn new(eye: [f64; 3], target: [f64; 3], fov_y: f64, size: [u32; 2]) -> Self {
+        // Shrunk as a whole if it is too large, so that the framing stays the same.
+        let [w, h] = size.map(f64::from);
+        let scale = (1280.0 / w.max(1.0)).min(960.0 / h.max(1.0)).min(1.0);
+        let side = |length: f64| ((length * scale).round() as u32).max(64);
+        Self {
+            eye: Some(eye),
+            target: Some(target),
+            fov_y: Some(fov_y),
+            width: Some(side(w)),
+            height: Some(side(h)),
+        }
+    }
+}
+
 /// Triangles of one flat colour each.
 #[derive(Default)]
 struct Mesh {

@@ -1,5 +1,6 @@
 //! AtlasCraft desktop application.
 
+mod agents;
 mod app;
 mod brush;
 mod cli;

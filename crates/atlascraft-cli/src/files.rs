@@ -77,6 +77,22 @@ impl Files {
         Ok(roots.check(&path, access)?)
     }
 
+    /// The real path of a file that may be read.
+    pub(crate) fn readable(&self, path: &Path) -> Result<PathBuf, FileError> {
+        self.resolve(path, Access::Read)
+    }
+
+    /// Whether both paths lead to the same writable file.
+    pub(crate) fn same_target(&self, a: &Path, b: &Path) -> bool {
+        match (
+            self.resolve(a, Access::Write),
+            self.resolve(b, Access::Write),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// Whether something is at `path`, which must be writable.
     pub fn exists(&self, path: &Path) -> Result<bool, FileError> {
         let path = self.resolve(path, Access::Write)?;
@@ -96,8 +112,12 @@ impl Files {
             return Err(FileError::NotAFile(path));
         }
         let file = std::fs::File::open(&path).map_err(io)?;
-        self.refuse_hard_link(&file.metadata().map_err(io)?, &path)?;
-        let mut bytes = Vec::new();
+        let metadata = file.metadata().map_err(io)?;
+        self.refuse_hard_link(&metadata, &path)?;
+        if metadata.len() > limit {
+            return Err(FileError::TooLarge(path));
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.take(limit + 1).read_to_end(&mut bytes).map_err(io)?;
         if bytes.len() as u64 > limit {
             return Err(FileError::TooLarge(path));

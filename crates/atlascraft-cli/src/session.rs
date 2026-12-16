@@ -1,9 +1,10 @@
-//! The tools run on a map held by this process, without a window.
+//! What the tools do to a map. The map is one held by this process without a window
+//! ([`Session`]), or the one open in the desktop app, which implements [`MapHost`].
 
 use std::path::{Path, PathBuf};
 
 use atlascraft_core::preview::{self, Picture};
-use atlascraft_core::{CellSize, Command, CommandError, Document, Mode, Settings, query};
+use atlascraft_core::{CellSize, Changes, Command, CommandError, Document, Mode, Settings, query};
 use craft_mcp_server::{image_result, text_result};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -32,6 +33,10 @@ enum ToolError {
     Invalid(&'static str),
     #[error("the map has unsaved changes; save it first or set discard_unsaved")]
     Unsaved,
+    #[error("the open map has unsaved changes of the user; they must be saved first")]
+    UnsavedInWindow,
+    #[error("{0}")]
+    Refused(String),
     #[error("{0} exists already; set overwrite to replace it")]
     Exists(PathBuf),
     #[error(transparent)]
@@ -41,17 +46,131 @@ enum ToolError {
 }
 
 /// What a tool answers with.
-enum Reply {
+pub enum Reply {
     Data(Value),
     Image(Vec<u8>, Value),
 }
 
-pub struct Session {
-    files: Files,
-    document: Document,
+/// The map the tools act on, and what is particular to where it is held.
+pub trait MapHost {
+    fn document(&self) -> &Document;
+    fn execute(&mut self, command: &Command) -> Result<Changes, CommandError>;
     /// The file the map came from or was last saved to.
+    fn path(&self) -> Option<&Path>;
+    fn is_unsaved(&self) -> bool;
+    fn replace(&mut self, document: Document, path: Option<PathBuf>);
+    /// The map was just written to `path`.
+    fn saved(&mut self, path: PathBuf);
+    /// `"headless"` or `"window"`, reported by `map_summary`.
+    fn kind(&self) -> &'static str;
+    /// Whether a tool may throw away unsaved changes when asked to.
+    fn may_discard(&self) -> bool {
+        true
+    }
+    /// Whether undo or redo may be applied now; the error says why not.
+    fn may_step(&self, _command: &Command) -> Result<(), String> {
+        Ok(())
+    }
+    /// What the person at the window sees.
+    fn camera_view(&self) -> Result<Reply, String> {
+        Err("there is no open window: AtlasCraft runs headless".to_owned())
+    }
+}
+
+/// A map held by this process.
+#[derive(Default)]
+struct Headless {
+    document: Document,
     path: Option<PathBuf>,
     unsaved: bool,
+}
+
+impl MapHost for Headless {
+    fn document(&self) -> &Document {
+        &self.document
+    }
+
+    fn execute(&mut self, command: &Command) -> Result<Changes, CommandError> {
+        let changes = self.document.execute(command)?;
+        self.unsaved |= !changes.chunks.is_empty();
+        Ok(changes)
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn is_unsaved(&self) -> bool {
+        self.unsaved
+    }
+
+    fn replace(&mut self, document: Document, path: Option<PathBuf>) {
+        *self = Self {
+            document,
+            path,
+            unsaved: false,
+        };
+    }
+
+    fn saved(&mut self, path: PathBuf) {
+        self.path = Some(path);
+        self.unsaved = false;
+    }
+
+    fn kind(&self) -> &'static str {
+        "headless"
+    }
+}
+
+/// The tools on a map of this process.
+pub struct Session {
+    files: Files,
+    map: Headless,
+}
+
+impl Session {
+    pub fn new(files: Files) -> Self {
+        Self {
+            files,
+            map: Headless::default(),
+        }
+    }
+
+    /// Whether closing the session would lose changes.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.map.unsaved
+    }
+}
+
+/// The MCP tool result of one call on `map`, with file access limited to `files`.
+pub fn call(map: &mut dyn MapHost, files: &Files, name: &str, args: &Value) -> Value {
+    match (Call { map, files }).run(name, args) {
+        Ok(Reply::Data(data)) => text_result(data.to_string(), false),
+        Ok(Reply::Image(png, info)) => image_result(&png, "image/png", info.to_string()),
+        Err(error) => text_result(error.to_string(), true),
+    }
+}
+
+/// A picture of the map through the camera of a window, described by `info`.
+pub fn camera_picture(
+    document: &Document,
+    eye: [f64; 3],
+    target: [f64; 3],
+    fov_y: f64,
+    size: [u32; 2],
+    mut info: Value,
+) -> Result<Reply, String> {
+    let args = view::ViewArgs::new(eye, target, fov_y, size);
+    let (picture, rendered) =
+        view::render(document.terrain(), &args).map_err(|error| error.to_string())?;
+    info["camera"] = rendered;
+    let png = png_bytes(&picture).map_err(|error| error.to_string())?;
+    Ok(Reply::Image(png, info))
+}
+
+struct Call<'a> {
+    map: &'a mut dyn MapHost,
+    files: &'a Files,
 }
 
 #[derive(Deserialize)]
@@ -123,30 +242,24 @@ fn png_bytes(picture: &Picture) -> Result<Vec<u8>, png::EncodingError> {
     Ok(bytes)
 }
 
-impl Session {
-    pub fn new(files: Files) -> Self {
-        Self {
-            files,
-            document: Document::default(),
-            path: None,
-            unsaved: false,
-        }
-    }
-
+impl Call<'_> {
     fn run(&mut self, name: &str, args: &Value) -> Result<Reply, ToolError> {
         match name {
             "map_new" => {
                 let args: NewArgs = parse(args)?;
                 self.may_replace(args.discard_unsaved)?;
                 let cell_size = args.cell_size.unwrap_or_default();
-                self.replace(Document::new(Settings { cell_size }), None);
+                self.map
+                    .replace(Document::new(Settings { cell_size }), None);
                 Ok(Reply::Data(self.summary()))
             }
             "map_open" => {
                 let args: OpenArgs = parse(args)?;
                 self.may_replace(args.discard_unsaved)?;
-                let document = self.files.load(&args.path)?;
-                self.replace(document, Some(args.path));
+                // Kept as a real path: the window saves to it from another folder.
+                let path = self.files.readable(&args.path)?;
+                let document = self.files.load(&path)?;
+                self.map.replace(document, Some(path));
                 Ok(Reply::Data(self.summary()))
             }
             "map_save" => self.save(parse(args)?),
@@ -174,41 +287,39 @@ impl Session {
             "redo" => self.history(&Command::Redo),
             "render_top" => self.render_top(&parse(args)?),
             "render_view" => {
-                let (picture, info) = view::render(self.document.terrain(), &parse(args)?)?;
+                let (picture, info) = view::render(self.map.document().terrain(), &parse(args)?)?;
                 Ok(Reply::Image(png_bytes(&picture)?, info))
             }
+            "camera_view" => self.map.camera_view().map_err(ToolError::Refused),
             _ => Err(ToolError::Invalid("unknown tool")),
         }
     }
 
     fn may_replace(&self, discard: Option<bool>) -> Result<(), ToolError> {
-        match self.unsaved && discard != Some(true) {
-            true => Err(ToolError::Unsaved),
-            false => Ok(()),
+        match (self.map.is_unsaved(), self.map.may_discard()) {
+            (true, false) => Err(ToolError::UnsavedInWindow),
+            (true, true) if discard != Some(true) => Err(ToolError::Unsaved),
+            _ => Ok(()),
         }
-    }
-
-    fn replace(&mut self, document: Document, path: Option<PathBuf>) {
-        self.document = document;
-        self.path = path;
-        self.unsaved = false;
     }
 
     fn save(&mut self, args: SaveArgs) -> Result<Reply, ToolError> {
-        let own = args.path.is_none() || args.path == self.path;
-        let path = args.path.or_else(|| self.path.clone());
+        let current = self.map.path().map(Path::to_owned);
+        let path = args.path.clone().or_else(|| current.clone());
         let path = path.ok_or(FileError::NoPath)?;
+        let own = args.path.is_none()
+            || current.is_some_and(|current| self.files.same_target(&current, &path));
         if !own && args.overwrite != Some(true) && self.files.exists(&path)? {
             return Err(ToolError::Exists(path));
         }
-        let written = self.files.save(&self.document, &path)?;
-        self.path = Some(path);
-        self.unsaved = false;
-        Ok(Reply::Data(json!({"saved": written.display().to_string()})))
+        let written = self.files.save(self.map.document(), &path)?;
+        let saved = written.display().to_string();
+        self.map.saved(written);
+        Ok(Reply::Data(json!({"saved": saved})))
     }
 
     fn summary(&self) -> Value {
-        let terrain = self.document.terrain();
+        let terrain = self.map.document().terrain();
         let cell = f64::from(terrain.cell_size());
         let painted = query::summary(terrain).map(|s| {
             let square = cell * cell;
@@ -223,8 +334,9 @@ impl Session {
         });
         json!({
             "cell_size": cell,
-            "file": self.path.as_deref().map(Path::display).map(|p| p.to_string()),
-            "unsaved_changes": self.unsaved,
+            "session": self.map.kind(),
+            "file": self.map.path().map(Path::display).map(|p| p.to_string()),
+            "unsaved_changes": self.map.is_unsaved(),
             "painted": painted,
         })
     }
@@ -245,7 +357,7 @@ impl Session {
         };
         let x = axis(args.min_x, args.max_x, count(args.columns)?);
         let z = axis(args.min_z, args.max_z, count(args.rows)?);
-        let terrain = self.document.terrain();
+        let terrain = self.map.document().terrain();
         let heights: Vec<Vec<Option<f64>>> = z
             .iter()
             .map(|&z| {
@@ -283,7 +395,7 @@ impl Session {
             && stroke.height.is_none()
             && let Some(&[x, z]) = stroke.points.first()
         {
-            let under = self.document.terrain().height_at(x as f32, z as f32);
+            let under = self.map.document().terrain().height_at(x as f32, z as f32);
             stroke.height = Some(under.unwrap_or(0.0));
         }
         let commands = vec![command; repeat as usize];
@@ -295,33 +407,33 @@ impl Session {
 
     /// Applies the commands as one undo step, or none of them.
     fn grouped(&mut self, commands: &[Command]) -> Result<Reply, ToolError> {
-        self.document.execute(&Command::BeginGroup)?;
+        self.map.execute(&Command::BeginGroup)?;
         let mut changed = false;
         for (index, command) in commands.iter().enumerate() {
-            match self.document.execute(command) {
+            match self.map.execute(command) {
                 Ok(changes) => changed |= !changes.chunks.is_empty(),
                 Err(source) => {
-                    self.document.execute(&Command::RollbackGroup)?;
+                    self.map.execute(&Command::RollbackGroup)?;
                     return Err(ToolError::Batch { index, source });
                 }
             }
         }
-        self.document.execute(&Command::EndGroup)?;
+        self.map.execute(&Command::EndGroup)?;
         Ok(self.changed(changed))
     }
 
     fn history(&mut self, command: &Command) -> Result<Reply, ToolError> {
-        let changes = self.document.execute(command)?;
+        self.map.may_step(command).map_err(ToolError::Refused)?;
+        let changes = self.map.execute(command)?;
         Ok(self.changed(!changes.chunks.is_empty()))
     }
 
-    fn changed(&mut self, changed: bool) -> Reply {
-        self.unsaved |= changed;
+    fn changed(&self, changed: bool) -> Reply {
         Reply::Data(json!({"terrain_changed": changed, "map": self.summary()}))
     }
 
     fn render_top(&self, args: &TopArgs) -> Result<Reply, ToolError> {
-        let terrain = self.document.terrain();
+        let terrain = self.map.document().terrain();
         let (min, max) = match (args.min_x, args.min_z, args.max_x, args.max_z) {
             (Some(x0), Some(z0), Some(x1), Some(z1)) => ([x0, z0], [x1, z1]),
             (None, None, None, None) => {
@@ -362,11 +474,7 @@ fn round(height: f32) -> f64 {
 
 impl Backend for Session {
     fn call(&mut self, name: &str, args: &Value) -> Value {
-        match self.run(name, args) {
-            Ok(Reply::Data(data)) => text_result(data.to_string(), false),
-            Ok(Reply::Image(png, info)) => image_result(&png, "image/png", info.to_string()),
-            Err(error) => text_result(error.to_string(), true),
-        }
+        call(&mut self.map, &self.files, name, args)
     }
 
     fn describe(&self) -> String {

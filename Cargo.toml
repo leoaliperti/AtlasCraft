@@ -10,9 +10,12 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive"] }
+craft-control = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862", features = ["agents"] }
+craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
 craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
 craft-raster3d = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
+atlascraft-cli = { path = "crates/atlascraft-cli" }
 atlascraft-core = { path = "crates/atlascraft-core" }
 atlascraft-player = { path = "crates/atlascraft-player" }
 atlascraft-render = { path = "crates/atlascraft-render" }

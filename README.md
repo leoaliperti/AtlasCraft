@@ -38,6 +38,18 @@ Unsaved work is copied to a recovery folder every 30 seconds and offered again a
 
 `--demo` starts with generated hills. `--lang en|it` picks the interface language and `--screenshot <file.png>` saves a picture of the window and exits.
 
+## AI agents
+
+`atlascraft-cli mcp` serves the map tools to an agent over MCP. Point your MCP client at it with the folders it may use:
+
+```sh
+atlascraft-cli mcp --automation-read-root <folder> --automation-write-root <folder>
+```
+
+To let the agent work on the map you have open, turn on **Allow agents** in the window (off by default, remembered). Changes then appear at once; each batch is one undo step, and a bar offers **Keep** or **Revert**. A change of your own keeps what the agent did before it. The agent can only undo its own changes and cannot discard your unsaved work. The app listens on the local machine only, with a new token each time, in a file only you can read.
+
+Without an open window that allows agents, or with `--headless`, the agent works on a map of its own.
+
 ## License
 
 [Apache-2.0](LICENSE).

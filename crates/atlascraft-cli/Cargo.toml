@@ -9,6 +9,8 @@ rust-version.workspace = true
 [dependencies]
 atlascraft-core.workspace = true
 clap.workspace = true
+craft-control.workspace = true
+craft-settings.workspace = true
 craft-mcp.workspace = true
 craft-mcp-server.workspace = true
 craft-raster3d.workspace = true

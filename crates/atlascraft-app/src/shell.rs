@@ -2,12 +2,13 @@
 //! keyboard shortcuts.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use atlascraft_core::{Document, Mode, Shape, demo};
 use craft::behavior::IconId;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::choice::Segmented;
+use craft::ui::choice::{Segmented, Switch};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Text};
 use craft::ui::form::{SliderField, SliderFieldLayout};
@@ -18,6 +19,7 @@ use craft::ui::value_drag::SliderScale;
 use eframe::egui::{self, Key, Modifiers, Ui};
 use eframe::egui_wgpu::RenderState;
 
+use crate::agents::{self, Agents};
 use crate::brush::{Brush, SIZE_RANGE};
 use crate::files::{Files, Next};
 use crate::i18n::Translator;
@@ -87,6 +89,7 @@ pub struct Shell {
     session: Session,
     files: Files,
     brush: Brush,
+    agents: Agents,
     title: String,
     /// Player View was asked for with Tab.
     toggle_view: bool,
@@ -99,6 +102,7 @@ impl Shell {
         context: &egui::Context,
         demo: bool,
         recovery_dir: Option<PathBuf>,
+        agents_dir: Option<PathBuf>,
     ) -> Self {
         let document = if demo {
             demo::document(DEMO_CELLS, 7)
@@ -113,6 +117,7 @@ impl Shell {
             session: Session::new(document),
             files,
             brush: Brush::default(),
+            agents: Agents::new(context, agents_dir),
             title: String::new(),
             toggle_view: false,
         }
@@ -169,6 +174,29 @@ impl Shell {
         }
     }
 
+    /// Answers one request of an agent, so that each change gets its own picture. A request that
+    /// arrives during a drag waits for its end, so that the drag stays one undo step.
+    pub fn serve_agents(&mut self, context: &egui::Context) {
+        let Some(request) = self.agents.next() else {
+            return;
+        };
+        if self.session.is_painting() {
+            self.agents.hold(request);
+            context.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        let before = self.session.revision();
+        let busy = self.files.busy();
+        let called = agents::answer(&request, &mut self.session, &self.view, self.brush, busy);
+        if let Some(name) = called {
+            self.agents.last_call = Some(name);
+        }
+        if self.session.revision() != before {
+            self.files.message = None;
+        }
+        context.request_repaint();
+    }
+
     /// Draws the window. Returns true when the user picked another language.
     pub fn show(&mut self, ui: &mut Ui, window: &eframe::Frame) -> bool {
         let before = self.translator.lang();
@@ -201,6 +229,7 @@ impl Shell {
                 |ui, _, shell: &mut Shell| status_bar(ui, shell),
             )
             .body(|ui, _, shell: &mut Shell| {
+                agent_bar(ui, shell);
                 let blocked = shell.files.busy();
                 let before = shell.session.revision();
                 let painted = shell
@@ -338,6 +367,7 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
     let t = &shell.translator;
     let label = t.t("Options").to_owned();
     let language = t.t("Language").to_owned();
+    let allow = t.t("Allow agents").to_owned();
     let shapes = [
         Entry::new(Shape::Circle, t.t("Circle").to_owned()),
         Entry::new(Shape::Square, t.t("Square").to_owned()),
@@ -357,10 +387,20 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
     let [size, hardness, shape, strength] = BRUSH_OPTIONS.map(|name| t.t(name).to_owned());
     let inside = shell.view.is_inside();
     let brush = &mut shell.brush;
+    let agents = &mut shell.agents;
     let mut clicked = None;
     Bar::new(label, BarKind::Options)
         .trailing(|ui, _| {
             Segmented::new(language.clone(), Bind::bound(&mut lang), &entries).show(ui);
+            let mut allowed = agents.is_allowed();
+            ui.add_enabled_ui(agents.is_available(), |ui| {
+                Switch::new(Bind::bound(&mut allowed))
+                    .label(allow.clone())
+                    .show(ui);
+            });
+            if allowed != agents.is_allowed() {
+                agents.set_allowed(allowed);
+            }
         })
         .show(ui, |ui, _| {
             if inside {
@@ -542,8 +582,60 @@ fn assets(ui: &mut Ui, translator: &Translator) {
         .show(ui);
 }
 
+/// Lets the user keep or take back what agents changed, in a bar above the map.
+fn agent_bar(ui: &mut Ui, shell: &mut Shell) {
+    let count = shell.session.agent_changes();
+    if count == 0 {
+        return;
+    }
+    let t = &shell.translator;
+    let title = format!("{} ({count})", t.t("Agent changes"));
+    let (keep, revert) = (t.t("Keep").to_owned(), t.t("Revert").to_owned());
+    let enabled = !shell.files.busy();
+    let mut answer = None;
+    Bar::new(title.clone(), BarKind::Options).show(ui, |ui, _| {
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal(|ui| {
+                Text::new(title.clone()).show(ui);
+                if Button::new(keep.clone()).show(ui).clicked() {
+                    answer = Some(true);
+                }
+                if Button::new(revert.clone()).show(ui).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+    });
+    match answer {
+        Some(true) => shell.session.keep_agent_changes(),
+        Some(false) => {
+            if let Err(error) = shell.session.revert_agent_changes() {
+                let refused = shell.translator.t("Could not revert");
+                shell.files.message = Some(format!("{refused}: {error}"));
+            }
+        }
+        None => return,
+    }
+    ui.ctx().request_repaint();
+}
+
+/// Whether agents can connect, and what they did last.
+fn agent_status(agents: &Agents, t: &Translator) -> String {
+    let state = if !agents.is_allowed() {
+        t.t("off").to_owned()
+    } else if let Some(error) = &agents.error {
+        format!("{}: {}", t.t("unavailable"), t.t(error))
+    } else if let Some(tool) = &agents.last_call {
+        format!("{} {tool}", t.t("last call"))
+    } else {
+        t.t("ready").to_owned()
+    };
+    format!("{}: {state}", t.t("Agent"))
+}
+
 fn status_bar(ui: &mut Ui, shell: &mut Shell) {
     let mut items = shell.view.status(&shell.translator);
+    items.insert(0, agent_status(&shell.agents, &shell.translator));
     items.insert(0, shell.file_name());
     if let Some(message) = &shell.files.message {
         items.insert(1, message.clone());

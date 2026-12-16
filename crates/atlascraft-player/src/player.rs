@@ -119,6 +119,18 @@ impl Player {
         self.previous.lerp(self.feet, part) + Vec3::Y * EYE_HEIGHT
     }
 
+    /// Puts the character on top of ground that has come to cover its feet, for a map that
+    /// changes around it.
+    pub fn rest_on(&mut self, world: &(impl Collider + ?Sized)) {
+        if let Some(surface) = world.floor(self.feet.x, self.feet.z, f32::MAX)
+            && surface.height > self.feet.y
+        {
+            self.feet.y = surface.height;
+            self.previous = self.feet;
+            self.velocity = Vec3::ZERO;
+        }
+    }
+
     pub fn yaw(&self) -> f32 {
         self.yaw
     }

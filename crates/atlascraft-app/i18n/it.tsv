@@ -17,7 +17,16 @@
 	Viewport CPU time	Tempo CPU viewport
 	Memory	Memoria
 	Agent	Agent
-	not connected	non collegato
+	off	disattivato
+	ready	pronto
+	unavailable	non disponibile
+	another AtlasCraft window already accepts agents	un’altra finestra di AtlasCraft accetta già gli agent
+	last call	ultima chiamata
+	Allow agents	Consenti agenti
+	Agent changes	Modifiche dell’agent
+	Keep	Mantieni
+	Revert	Annulla
+	Could not revert	Impossibile annullare
 	Raise	Alza
 	Lower	Abbassa
 	Smooth	Smussa

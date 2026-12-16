@@ -44,6 +44,7 @@ mod tests {
         let write = base.join("write");
         let args = [
             "mcp",
+            "--headless",
             "--automation-read-root",
             read.to_str().unwrap(),
             "--automation-write-root",

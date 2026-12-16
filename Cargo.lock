@@ -373,15 +373,19 @@ dependencies = [
 name = "atlascraft-app"
 version = "0.1.0"
 dependencies = [
+ "atlascraft-cli",
  "atlascraft-core",
  "atlascraft-player",
  "atlascraft-render",
  "craft",
+ "craft-atomic",
+ "craft-control",
  "eframe",
  "egui",
  "glam",
  "log",
  "png 0.18.1",
+ "serde_json",
 ]
 
 [[package]]
@@ -390,9 +394,11 @@ version = "0.1.0"
 dependencies = [
  "atlascraft-core",
  "clap",
+ "craft-control",
  "craft-mcp",
  "craft-mcp-server",
  "craft-raster3d",
+ "craft-settings",
  "glam",
  "png 0.18.1",
  "serde",
@@ -1013,6 +1019,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-ai-agents"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-ai-integrations?rev=d94a3593adcff504eaaad9e5aee4c84fd2f07a72#d94a3593adcff504eaaad9e5aee4c84fd2f07a72"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-appkit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=27d416a82d102b606d95a57773459ca7e2b68862#27d416a82d102b606d95a57773459ca7e2b68862"
@@ -1164,8 +1180,13 @@ name = "craft-control"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=27d416a82d102b606d95a57773459ca7e2b68862#27d416a82d102b606d95a57773459ca7e2b68862"
 dependencies = [
+ "craft-ai-agents",
+ "craft-atomic",
  "craft-control-protocol",
+ "craft-flags",
  "craft-platform",
+ "dirs",
+ "log",
  "serde",
  "serde_json",
 ]
@@ -1252,6 +1273,16 @@ dependencies = [
  "kurbo",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "craft-flags"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=27d416a82d102b606d95a57773459ca7e2b68862#27d416a82d102b606d95a57773459ca7e2b68862"
+dependencies = [
+ "craft-atomic",
+ "dirs",
+ "toml_edit",
 ]
 
 [[package]]

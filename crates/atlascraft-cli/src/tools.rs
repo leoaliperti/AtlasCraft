@@ -23,6 +23,11 @@ the origin and heights 10000 m from sea level.
 Workflow: map_new or map_open, then brush_stroke or batch, check with render_top, render_view, \
 map_summary and map_heights, then map_save. Changes are only kept on disk by map_save.
 
+When the AtlasCraft window is open and allows agents, the tools act on the map the user sees and \
+map_summary says session \"window\": changes show at once, each batch or stroke is one undo step, \
+the user can keep or revert them, and camera_view shows what the user looks at. Otherwise the \
+session is \"headless\": a map of your own.
+
 Shaping tips: `raise` adds at most `strength` metres per dab, and a dab is stamped every quarter \
 radius along the line, so one pass over a point adds about 6 x strength metres and a single point \
 only `strength` metres. To set an elevation directly, use `flatten` with `height` and strength 1: \
@@ -202,7 +207,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "undo",
             "Undo",
-            "Take back the last change.",
+            "Take back the last change. In the open window only your own latest changes can be undone, not the user's.",
             object(json!({}), &[]),
             Effect::Edits,
         ),
@@ -212,6 +217,13 @@ pub fn definitions() -> Vec<Value> {
             "Bring back the last undone change.",
             object(json!({}), &[]),
             Effect::Edits,
+        ),
+        tool(
+            "camera_view",
+            "What the user sees",
+            "A picture of the map through the camera of the open AtlasCraft window (without the interface), with the camera position and direction, the view mode (editor, or walking or flying in Player View), the selected brush tool and where the pointer is on the map. Fails when no window is open.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
         ),
         tool(
             "render_top",

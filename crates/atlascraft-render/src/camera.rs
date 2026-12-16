@@ -47,6 +47,11 @@ impl Camera {
         }
     }
 
+    /// Vertical field of view in radians.
+    pub fn fov_y(&self) -> f32 {
+        self.fov_y
+    }
+
     /// Heading in radians; 0 looks along -Z.
     pub fn yaw(&self) -> f32 {
         self.yaw
