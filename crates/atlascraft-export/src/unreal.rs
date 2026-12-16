@@ -112,6 +112,9 @@ struct Placement {
     location: Xyz,
     yaw: f64,
     scale: Xyz,
+    /// For instances tilted with the ground: where their up points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    up: Option<Xyz>,
 }
 
 /// AtlasCraft `(x, y, z)` in metres as an Unreal position in centimetres.
@@ -212,6 +215,7 @@ pub(crate) fn export<E: std::error::Error + 'static>(
             yaw: (-i.yaw).rem_euclid(360.0),
             // The model's y axis is up, which is Unreal's z.
             scale: [i.scale[0], i.scale[2], i.scale[1]].into(),
+            up: i.up.map(|[x, y, z]| [x, z, y].into()),
         })
         .collect();
     out.json(

@@ -32,6 +32,8 @@ pub struct Object {
     pub yaw: f64,
     /// Whether the object may change the ground.
     pub adapt_terrain: bool,
+    /// The brush preset that painted it, if one did; the scatter eraser removes only those.
+    pub preset: Option<String>,
 }
 
 /// The block under an object: the unit block of a foundation asset scaled by
@@ -112,7 +114,7 @@ impl Object {
 }
 
 /// Distance from `p` to a polygon, 0 inside it.
-fn distance(polygon: &[[f64; 2]], p: [f64; 2]) -> f64 {
+pub(crate) fn distance(polygon: &[[f64; 2]], p: [f64; 2]) -> f64 {
     let mut inside = false;
     let mut nearest = f64::MAX;
     for (i, &a) in polygon.iter().enumerate() {

@@ -23,6 +23,11 @@ the origin and heights 10000 m from sea level.
 Objects (houses, trees, cars...) come from asset_list and are placed with object_place; new ones \
 are made following asset_guide and added with asset_import.
 
+Water: river_add carves a river along a line from source to mouth, lake_add floods a closed basin. \
+Vegetation and props: brush_paint scatters assets along a stroke using a preset (built-in forest_mixed, \
+forest_pine, forest_broadleaf, forest_palm, or your own from brush_preset_create); scatter_erase \
+removes them. Rivers and lakes are rules over the painted ground: deleting one restores it.
+
 Workflow: map_new or map_open, then brush_stroke, object_place or batch, check with render_top, render_view, \
 map_summary and map_heights, then map_save. Changes are only kept on disk by map_save.
 
@@ -93,6 +98,61 @@ fn stroke_properties() -> Value {
     })
 }
 
+fn line(description: &str) -> Value {
+    json!({"type": "array", "minItems": 1, "maxItems": atlascraft_core::MAX_POINTS,
+        "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+        "description": description})
+}
+
+/// The properties of the water, painting and eraser commands, shared by their tools and `batch`.
+fn nature_properties() -> Value {
+    use atlascraft_core::water::{RIVER_DEPTH, RIVER_WIDTH};
+    let (low, high) = atlascraft_core::RADIUS_RANGE;
+    json!({
+        "points": line("Line of [x, z] world positions in metres. A river runs from the first point (source) to the last (mouth)."),
+        "width": {"type": "number", "minimum": RIVER_WIDTH.0, "maximum": RIVER_WIDTH.1, "description": "River: width of the water in metres."},
+        "depth": {"type": "number", "minimum": RIVER_DEPTH.0, "maximum": RIVER_DEPTH.1, "description": "River: metres from the water surface to the bed."},
+        "point": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "Lake: [x, z] of a place inside the basin, on painted ground below level."},
+        "level": {"type": "number", "description": "Lake: height of the water surface in metres."},
+        "preset": {"type": "string", "description": "Brush preset name, from brush_preset_list."},
+        "radius": {"type": "number", "minimum": low, "maximum": high, "description": "Metres around the line that are painted or erased."},
+        "seed": {"type": "integer", "minimum": 0, "description": "Random seed: the same map, stroke and seed give the same result. Default 0."},
+        "id": {"type": "integer", "minimum": 1, "description": "Id of the river, lake or object."},
+    })
+}
+
+fn pick(all: Value, names: &[&str]) -> Value {
+    let mut all = all;
+    if let Some(map) = all.as_object_mut() {
+        map.retain(|name, _| names.contains(&name.as_str()));
+    }
+    all
+}
+
+fn preset_properties() -> Value {
+    use atlascraft_core::scatter::{DENSITY_RANGE, MAX_PRESET_ASSETS, SCALE_RANGE, SPACING_RANGE};
+    let pair = json!({"type": "array", "items": {"type": "number", "minimum": SCALE_RANGE.0, "maximum": SCALE_RANGE.1}, "minItems": 2, "maxItems": 2,
+        "description": "Smallest and largest random scale factor. Default [1, 1]. Assets that shape the ground (buildings, benches) become objects and are not scaled."});
+    json!({
+        "name": {"type": "string", "description": "a-z, 0-9 and _; saving an existing name replaces it. Built-in forest names are taken."},
+        "assets": {"type": "array", "minItems": 1, "maxItems": MAX_PRESET_ASSETS,
+            "items": object(json!({
+                "asset": {"type": "string", "description": "Asset id, from asset_list."},
+                "weight": {"type": "number", "minimum": 0.001, "maximum": 1000, "description": "How often it is picked compared with the others. Default 1."},
+            }), &["asset"]),
+            "description": "What is scattered."},
+        "density": {"type": "number", "minimum": DENSITY_RANGE.0, "maximum": DENSITY_RANGE.1, "description": "Instances per 100 square metres, before exclusions and spacing."},
+        "min_spacing": {"type": "number", "minimum": SPACING_RANGE.0, "maximum": SPACING_RANGE.1, "description": "Metres kept between instances. Default 0."},
+        "yaw": {"type": "number", "minimum": -360, "maximum": 360, "description": "Facing in degrees before variation. Default 0."},
+        "yaw_variation": {"type": "number", "minimum": 0, "maximum": 360, "description": "Width of the random turn around yaw, in degrees. Default 360."},
+        "scale": pair,
+        "align": {"type": "string", "enum": ["upright", "slope"], "description": "Stand vertical or tilt with the ground. Default upright. Assets that shape the ground stay upright."},
+        "max_slope": {"type": "number", "minimum": 0, "maximum": 90, "description": "Steepest ground to put anything on, degrees. Default 90."},
+        "avoid_water": {"type": "boolean", "description": "Leave out rivers, lakes and the sea. Default true."},
+        "avoid_objects": {"type": "boolean", "description": "Leave out places under objects. Default true."},
+    })
+}
+
 /// The properties of the object commands, shared by the object tools and `batch`.
 fn object_properties() -> Value {
     json!({
@@ -118,9 +178,16 @@ fn batch_schema() -> Value {
     if let (Some(all), Value::Object(more)) = (properties.as_object_mut(), object_properties()) {
         all.extend(more);
     }
+    // Shared names keep the wording of the stroke.
+    if let (Some(all), Value::Object(more)) = (properties.as_object_mut(), nature_properties()) {
+        for (name, schema) in more {
+            all.entry(name).or_insert(schema);
+        }
+    }
     properties["type"] = json!({"type": "string",
-        "enum": ["stroke", "object_place", "object_move", "object_rotate", "object_delete"],
-        "description": "stroke needs mode, points, radius, hardness, shape, strength. object_place needs asset and position (yaw, adapt_terrain optional). object_move needs id and position (yaw optional), object_rotate id and yaw, object_delete id."});
+        "enum": ["stroke", "object_place", "object_move", "object_rotate", "object_delete",
+            "river_add", "river_delete", "lake_add", "lake_delete", "brush_paint", "scatter_erase"],
+        "description": "stroke needs mode, points, radius, hardness, shape, strength. object_place needs asset and position (yaw, adapt_terrain optional). object_move needs id and position (yaw optional), object_rotate id and yaw, object_delete id. river_add needs points, width, depth; lake_add point and level; river_delete and lake_delete id; brush_paint preset, points, radius (seed optional); scatter_erase points and radius (preset optional)."});
     properties["continues"] = json!({"type": "boolean", "description": "Stroke only: goes on from the previous command, a stroke with the same brush. Default false."});
     let items = object(properties, &["type"]);
     object(
@@ -238,7 +305,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "batch",
             "Batch of commands",
-            "Apply several brush strokes and object commands as one undo step. If any is refused, none is applied.",
+            "Apply several terrain, object, water and painting commands as one undo step. If any is refused, none is applied.",
             batch_schema(),
             Effect::Edits,
         ),
@@ -318,6 +385,98 @@ pub fn definitions() -> Vec<Value> {
             Effect::ReadOnly,
         ),
         tool(
+            "river_add",
+            "Add river",
+            "Carve a river along a line, from the source (first point) to the mouth (last point), as one undo step. The water surface follows the lowest ground met so far, so it never goes uphill; higher ground on the way is cut through (refused if the cut would exceed 30 m). The painted terrain itself is kept: river_delete restores it. Returns the river's id.",
+            object(
+                pick(nature_properties(), &["points", "width", "depth"]),
+                &["points", "width", "depth"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "river_delete",
+            "Delete river",
+            "Remove a river; the ground it had carved is restored.",
+            object(pick(nature_properties(), &["id"]), &["id"]),
+            Effect::Edits,
+        ),
+        tool(
+            "river_list",
+            "List rivers",
+            "The rivers with id, line, width, depth and the water level at source and mouth.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "lake_add",
+            "Add lake",
+            "Fill the basin around a point with water up to a level. Refused, with the place of the leak, if the water would reach void (empty map or sea), or if the basin is too large. Shape the basin first with brush_stroke. Returns the lake's id. If later edits open the basin, the lake stays but holds no water (see lake_list).",
+            object(
+                pick(nature_properties(), &["point", "level"]),
+                &["point", "level"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "lake_delete",
+            "Delete lake",
+            "Remove a lake.",
+            object(pick(nature_properties(), &["id"]), &["id"]),
+            Effect::Edits,
+        ),
+        tool(
+            "lake_list",
+            "List lakes",
+            "The lakes with id, point, level, flooded area and, for a lake that holds no water now, why.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "brush_preset_create",
+            "Create brush preset",
+            "Save a scatter brush in the project (one undo step): which assets, how dense, how they vary and what they keep away from. It is data only; paint with it using brush_paint. Saving an existing name replaces the preset and leaves what was painted.",
+            object(preset_properties(), &["name", "assets", "density"]),
+            Effect::Edits,
+        ),
+        tool(
+            "brush_preset_list",
+            "List brush presets",
+            "The presets saved in the project, the built-in forest presets and how many instances of each are shown on the map.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "brush_preset_delete",
+            "Delete brush preset",
+            "Delete a saved preset. What was painted with it stays.",
+            object(
+                json!({"name": {"type": "string", "description": "Preset name."}}),
+                &["name"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "brush_paint",
+            "Paint with a preset",
+            "Scatter a preset's assets within radius of a line, as one undo step. Deterministic for the same map, stroke and seed. Paint only places on existing ground; the answer counts what was placed and what was left out (off the map, water, too steep, objects, too close), so check it. Painting the same area again keeps the spacing. Assets that shape the ground, such as buildings, become ordinary objects with their foundations.",
+            object(
+                pick(nature_properties(), &["preset", "points", "radius", "seed"]),
+                &["preset", "points", "radius"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "scatter_erase",
+            "Erase painted things",
+            "Remove painted vegetation and props, including objects a preset painted, within radius of a line (one undo step). Objects placed with object_place are not touched.",
+            object(
+                pick(nature_properties(), &["preset", "points", "radius"]),
+                &["points", "radius"],
+            ),
+            Effect::Edits,
+        ),
+        tool(
             "undo",
             "Undo",
             "Take back the last change. In the open window only your own latest changes can be undone, not the user's.",
@@ -341,7 +500,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "render_top",
             "Top-down picture",
-            "A PNG of the map from straight above, shaded by height and slope (sand at the shore, then green, brown, grey, white above 150 m; blue is water, dark blue is empty sea). +X is right, +Z is down; grid lines are labelled with world coordinates. By default it frames everything painted.",
+            "A PNG of the map from straight above, shaded by height and slope (sand at the shore, then green, brown, grey, white above 150 m; blue is water, dark blue is empty sea). Rivers, lakes, painted instances (dots) and objects are drawn. +X is right, +Z is down; grid lines are labelled with world coordinates. By default it frames everything painted.",
             object(
                 json!({
                     "min_x": number("West edge, metres. Give all four edges or none."),

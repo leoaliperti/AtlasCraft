@@ -14,11 +14,15 @@ mod pick;
 pub mod preview;
 mod project;
 pub mod query;
+pub mod scatter;
 pub mod terrain;
+pub mod water;
 
 pub use asset::{Asset, AssetError, Library};
 pub use command::{Command, CommandError, MAX_POINTS, Mode, RADIUS_RANGE, Shape, Stroke};
 pub use document::{CellSize, Changes, Document, Preview, Settings};
 pub use object::{Foundation, MAX_OBJECTS, Object, Placed, Solid, to_world};
 pub use project::ProjectError;
+pub use scatter::{Kind, PaintReport, Preset, Scattered};
 pub use terrain::{Chunk, ChunkKey, Terrain};
+pub use water::{Lake, River};

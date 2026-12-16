@@ -268,8 +268,8 @@ fn hostile_objects_and_assets_are_refused() {
     assert!(project(unused, bench.model()).is_err());
     assert!(load(&[("project.json", &manifest(1))]).is_ok());
     assert!(matches!(
-        load(&[("project.json", &manifest(3))]),
-        Err(ProjectError::Version(3))
+        load(&[("project.json", &manifest(4))]),
+        Err(ProjectError::Version(4))
     ));
 
     let described = String::from_utf8_lossy(bench.json()).into_owned();

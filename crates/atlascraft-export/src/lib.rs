@@ -23,7 +23,7 @@
 //!
 //! Never-painted ground is the sea bed, [`SEA_BED_DEPTH`] metres below the lowest of sea level
 //! and the painted ground, and a separate water surface covers it at the height of the editor's
-//! sea. Material weights follow the slope and height rules of the editor's viewport.
+//! sea. Rivers and lakes are a second water mesh (`inland-water`). Material weights follow the slope and height rules of the editor's viewport.
 
 mod ground;
 mod map_glb;
@@ -71,7 +71,7 @@ impl Default for Options {
 pub struct Report {
     /// Relative paths of the files.
     pub files: Vec<String>,
-    /// Objects of the map in the export.
+    /// Objects and painted instances of the map in the export.
     pub objects: usize,
     /// What differs from the map, or needs the user's attention.
     pub notes: Vec<String>,
@@ -136,7 +136,7 @@ pub fn export<E: std::error::Error + 'static>(
     let mut out = Output {
         write: &mut write,
         report: Report {
-            objects: document.object_count(),
+            objects: document.object_count() + document.instances().count(),
             ..Report::default()
         },
     };

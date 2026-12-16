@@ -76,6 +76,9 @@ struct Placement {
     position: Xyz,
     yaw: f64,
     scale: Xyz,
+    /// For instances tilted with the ground: where their up points.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    up: Option<Xyz>,
 }
 
 /// Cells along one side of a tile: the power of two that holds the map, at most as asked.
@@ -180,6 +183,7 @@ pub(crate) fn export<E: std::error::Error + 'static>(
             position: [i.position[0], i.position[1], -i.position[2]].into(),
             yaw: (180.0 - i.yaw).rem_euclid(360.0),
             scale: i.scale.into(),
+            up: i.up.map(|[x, y, z]| [x, y, -z].into()),
         })
         .collect();
     let layers = MATERIALS

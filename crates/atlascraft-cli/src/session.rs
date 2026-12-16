@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use atlascraft_core::asset::{Category, MAX_DESCRIPTION_BYTES, MAX_MODEL_BYTES};
 use atlascraft_core::preview::{self, Picture};
+use atlascraft_core::scatter::builtin_presets;
 use atlascraft_core::{
     Asset, AssetError, CellSize, Changes, Command, CommandError, Document, Library, Mode, Placed,
     Settings, query,
@@ -382,15 +383,13 @@ impl Call<'_> {
                     .enumerate()
                     .map(|(index, value)| match tools::command(value) {
                         Ok(
-                            command @ (Command::Stroke(_)
-                            | Command::ObjectPlace { .. }
-                            | Command::ObjectMove { .. }
-                            | Command::ObjectRotate { .. }
-                            | Command::ObjectDelete { .. }),
-                        ) => Ok(command),
-                        Ok(_) => Err(ToolError::Invalid(
-                            "a batch holds only stroke and object commands",
-                        )),
+                            Command::BeginGroup
+                            | Command::EndGroup
+                            | Command::RollbackGroup
+                            | Command::Undo
+                            | Command::Redo,
+                        ) => Err(ToolError::Invalid("a batch holds only commands that edit")),
+                        Ok(command) => Ok(command),
                         Err(source) => Err(ToolError::BatchSyntax { index, source }),
                     })
                     .collect::<Result<Vec<_>, _>>()?;
@@ -405,6 +404,17 @@ impl Call<'_> {
                 self.edit_object(name, args)
             }
             "object_list" => self.objects(&parse(args)?),
+            "river_add"
+            | "river_delete"
+            | "lake_add"
+            | "lake_delete"
+            | "brush_preset_create"
+            | "brush_preset_delete"
+            | "brush_paint"
+            | "scatter_erase" => self.single(name, args),
+            "river_list" => Ok(Reply::Data(self.rivers())),
+            "lake_list" => Ok(Reply::Data(self.lakes())),
+            "brush_preset_list" => Ok(Reply::Data(self.presets())),
             "undo" => self.history(&Command::Undo),
             "redo" => self.history(&Command::Redo),
             "render_top" => self.render_top(&parse(args)?),
@@ -478,7 +488,100 @@ impl Call<'_> {
             "unsaved_changes": self.map.is_unsaved(),
             "painted": painted,
             "objects": self.map.document().object_count(),
+            "instances": self.map.document().instance_count(),
+            "rivers": self.map.document().rivers().count(),
+            "lakes": self.map.document().lakes().count(),
+            "dry_lakes": self.dry_lakes(),
         })
+    }
+
+    /// Lakes that hold no water as the ground is now.
+    fn dry_lakes(&self) -> Vec<Value> {
+        let document = self.map.document();
+        document
+            .lakes()
+            .filter_map(|lake| {
+                let problem = document.lake_problem(lake.id)?.to_string();
+                Some(json!({"id": lake.id, "problem": problem}))
+            })
+            .collect()
+    }
+
+    fn rivers(&self) -> Value {
+        let document = self.map.document();
+        let rivers: Vec<Value> = document
+            .rivers()
+            .map(|river| {
+                let profile = document.river_profile(river.id).unwrap_or_default();
+                json!({
+                    "id": river.id,
+                    "points": river.points,
+                    "width": river.width,
+                    "depth": river.depth,
+                    "source_water_level": profile.first().map(|s| round(s.surface)),
+                    "mouth_water_level": profile.last().map(|s| round(s.surface)),
+                })
+            })
+            .collect();
+        json!({"rivers": rivers})
+    }
+
+    fn lakes(&self) -> Value {
+        let document = self.map.document();
+        let lakes: Vec<Value> = document
+            .lakes()
+            .map(|lake| {
+                json!({
+                    "id": lake.id,
+                    "point": lake.point,
+                    "level": round(lake.level),
+                    "area_m2": document.lake_area(lake.id),
+                    "problem": document.lake_problem(lake.id).map(ToString::to_string),
+                })
+            })
+            .collect();
+        json!({"lakes": lakes})
+    }
+
+    fn presets(&self) -> Value {
+        let builtin = builtin_presets();
+        let saved: Vec<_> = self.map.document().presets().collect();
+        let painted: Vec<Value> = {
+            let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+            for instance in self.map.document().instances() {
+                *counts.entry(&instance.kind.preset).or_default() += 1;
+            }
+            counts
+                .into_iter()
+                .map(|(preset, shown)| json!({"preset": preset, "instances_shown": shown}))
+                .collect()
+        };
+        json!({"saved": saved, "builtin": builtin, "on_map": painted})
+    }
+
+    /// One command as one undo step.
+    fn single(&mut self, name: &str, args: &Value) -> Result<Reply, ToolError> {
+        let mut fields: Map<String, Value> = parse(args)?;
+        fields.retain(|_, value| !value.is_null());
+        fields.insert("type".to_owned(), json!(name));
+        let command = tools::command(Value::Object(fields))?;
+        let mut reply =
+            self.grouped(std::slice::from_ref(&command))
+                .map_err(|error| match error {
+                    ToolError::Batch { source, .. } => ToolError::Command(source),
+                    other => other,
+                })?;
+        let id = match command {
+            Command::RiverAdd { .. } => self.map.document().rivers().map(|r| r.id).max(),
+            Command::LakeAdd { .. } => self.map.document().lakes().map(|l| l.id).max(),
+            _ => None,
+        };
+        if let Some(id) = id
+            && let Reply::Data(data) = &mut reply
+        {
+            data["id"] = json!(id);
+        }
+        Ok(reply)
     }
 
     fn heights(&self, args: &HeightsArgs) -> Result<Reply, ToolError> {
@@ -550,6 +653,7 @@ impl Call<'_> {
         self.map.execute(&Command::BeginGroup)?;
         let mut total = Changes::default();
         let mut placed = Vec::new();
+        let mut painted = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             match self.map.execute(command) {
                 Ok(changes) => {
@@ -558,6 +662,10 @@ impl Call<'_> {
                     }
                     total.chunks.extend(changes.chunks);
                     total.objects.extend(changes.objects);
+                    total.water |= changes.water;
+                    total.instances |= changes.instances;
+                    total.presets |= changes.presets;
+                    painted.extend(changes.painted);
                 }
                 Err(source) => {
                     self.map.execute(&Command::RollbackGroup)?;
@@ -572,6 +680,11 @@ impl Call<'_> {
         {
             data["placed"] = json!(placed);
         }
+        if !painted.is_empty()
+            && let Reply::Data(data) = &mut reply
+        {
+            data["painted"] = json!(painted);
+        }
         Ok(reply)
     }
 
@@ -585,6 +698,9 @@ impl Call<'_> {
         Reply::Data(json!({
             "terrain_changed": !changes.chunks.is_empty(),
             "objects_changed": changes.objects,
+            "water_changed": changes.water,
+            "instances_changed": changes.instances,
+            "presets_changed": changes.presets,
             "map": self.summary(),
         }))
     }
@@ -595,7 +711,11 @@ impl Call<'_> {
         fields.retain(|_, value| !value.is_null());
         fields.insert("type".to_owned(), json!(name));
         let command = tools::command(Value::Object(fields))?;
-        let changes = self.map.execute(&command)?;
+        // A group makes it an undo step that the window attributes to its author.
+        self.map.execute(&Command::BeginGroup)?;
+        let result = self.map.execute(&command);
+        self.map.execute(&Command::EndGroup)?;
+        let changes = result?;
         let id = match command {
             Command::ObjectMove { id, .. }
             | Command::ObjectRotate { id, .. }
@@ -722,7 +842,31 @@ impl Call<'_> {
                 .round()
                 .max(1.0)
         });
-        let mut picture = preview::top_down(terrain, min, max, pixels[0] as u32, pixels[1] as u32);
+        let [width, height] = pixels.map(|p| p as u32);
+        let water = Some(document.water());
+        let mut picture = preview::top_down(terrain, min, max, width, height, water);
+        // At least a pixel and a half wide, so that small instances do not vanish.
+        let dot = (0.75 * (max[0] - min[0]) / f64::from(width.max(1))) as f32;
+        for instance in document.instances() {
+            let info = instance.kind.asset.info();
+            let size = info
+                .footprint
+                .iter()
+                .map(|p| p[0].hypot(p[1]))
+                .fold(0.0, f32::max);
+            // Crowns are wider than the footprint of a trunk.
+            let radius = (size * instance.scale).max(info.height * instance.scale / 6.0);
+            let radius = radius.max(dot);
+            let [x, z] = instance.position.map(|v| v as f32);
+            let diamond = [
+                [x - radius, z],
+                [x, z - radius],
+                [x + radius, z],
+                [x, z + radius],
+            ];
+            let color = view::category_color(info.category);
+            preview::draw_footprint(&mut picture, min, max, &diamond, color);
+        }
         for placed in document.placements() {
             let footprint: Vec<[f32; 2]> = placed
                 .object

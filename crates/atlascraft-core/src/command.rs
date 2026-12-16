@@ -8,7 +8,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::scatter::{MAX_PAINTED, MAX_PRESET_ASSETS, MAX_PRESETS, MAX_SCATTERED, Preset};
 use crate::terrain::{MAX_CHUNKS, MAX_COORDINATE, MAX_HEIGHT};
+use crate::water::{LakeProblem, MAX_LAKES, MAX_RIVER_CUT, MAX_RIVER_POINTS};
 
 /// Smallest and largest brush radius in metres.
 pub const RADIUS_RANGE: (f64, f64) = (0.25, 256.0);
@@ -47,6 +49,44 @@ pub enum Command {
     },
     ObjectDelete {
         id: u64,
+    },
+    /// A river from its source (the first point) to its mouth.
+    RiverAdd {
+        points: Vec<[f64; 2]>,
+        width: f64,
+        depth: f64,
+    },
+    RiverDelete {
+        id: u64,
+    },
+    /// Fill the basin around `point` up to `level`.
+    LakeAdd {
+        point: [f64; 2],
+        level: f32,
+    },
+    LakeDelete {
+        id: u64,
+    },
+    /// Save a brush preset in the project, replacing one of the same name.
+    BrushPresetCreate(Preset),
+    BrushPresetDelete {
+        name: String,
+    },
+    /// Paint instances with a preset along a stroke.
+    BrushPaint {
+        preset: String,
+        points: Vec<[f64; 2]>,
+        radius: f64,
+        #[serde(default)]
+        seed: u64,
+    },
+    /// Remove painted instances, and objects painted with a preset, near a stroke.
+    ScatterErase {
+        points: Vec<[f64; 2]>,
+        radius: f64,
+        /// Only what this preset painted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<String>,
     },
     /// Start collecting the following commands into one undo step (a drag, an agent batch).
     BeginGroup,
@@ -112,7 +152,7 @@ pub struct Stroke {
 }
 
 /// Why a command was refused. A refused command changes nothing.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum CommandError {
     #[error("{0} must be a finite number")]
     NotFinite(&'static str),
@@ -144,6 +184,44 @@ pub enum CommandError {
     FoundationAlone(String),
     #[error("the map cannot hold more objects")]
     TooManyObjects,
+    #[error("a river needs between 2 and {MAX_RIVER_POINTS} points")]
+    RiverPoints,
+    #[error("a river must be 1 m to 20 km long")]
+    RiverLength,
+    #[error("the map cannot hold more or longer rivers")]
+    TooManyRivers,
+    #[error("there is no river {0}")]
+    UnknownRiver(u64),
+    #[error(
+        "the river would have to cut {0:.0} m into the ground, more than {MAX_RIVER_CUT} m; \
+         water flows from the first point to the last, so draw it downhill or around the high ground"
+    )]
+    RiverCut(f32),
+    #[error("there is no painted ground along the river")]
+    RiverOffMap,
+    #[error("a map holds at most {MAX_LAKES} lakes")]
+    TooManyLakes,
+    #[error("there is no lake {0}")]
+    UnknownLake(u64),
+    #[error("cannot make the lake: {0}")]
+    Lake(#[from] LakeProblem),
+    #[error("a preset name is 1 to 64 characters of a-z, 0-9 and _")]
+    PresetName,
+    #[error("a preset needs 1 to {MAX_PRESET_ASSETS} assets")]
+    PresetAssets,
+    #[error("{0:?} is a built-in preset; choose another name")]
+    BuiltinPreset(String),
+    #[error("a map holds at most {MAX_PRESETS} presets")]
+    TooManyPresets,
+    #[error("there is no brush preset {0:?}")]
+    UnknownPreset(String),
+    #[error(
+        "one command would paint too much (limit {MAX_PAINTED} instances); use a smaller radius, \
+         a shorter stroke or a lower density"
+    )]
+    PaintTooLarge,
+    #[error("the map cannot hold more than {MAX_SCATTERED} instances or their assets")]
+    TooManyInstances,
 }
 
 pub(crate) fn within(

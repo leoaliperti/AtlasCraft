@@ -60,6 +60,7 @@ public static class AtlasCraftImporter
         public Vector3 position;
         public float yaw;
         public Vector3 scale;
+        public Vector3 up;
     }
 
     [MenuItem("Tools/AtlasCraft/Import exported map")]
@@ -120,7 +121,11 @@ public static class AtlasCraftImporter
         {
             var holder = new GameObject(placement.name);
             holder.transform.SetParent(root.transform, false);
-            holder.transform.SetPositionAndRotation(placement.position, Quaternion.Euler(0f, placement.yaw, 0f));
+            var rotation = Quaternion.Euler(0f, placement.yaw, 0f);
+            // "up" is only given for models tilted with the ground.
+            if (placement.up != Vector3.zero)
+                rotation = Quaternion.FromToRotation(Vector3.up, placement.up) * rotation;
+            holder.transform.SetPositionAndRotation(placement.position, rotation);
             holder.transform.localScale = placement.scale;
             var instance = (GameObject)PrefabUtility.InstantiatePrefab(models[placement.asset]);
             instance.transform.SetParent(holder.transform, false);

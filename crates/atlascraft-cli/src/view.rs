@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use atlascraft_core::asset::Category;
-use atlascraft_core::preview::{Picture, SEA_COLOR, surface_color};
-use atlascraft_core::{Document, Placed, Terrain, query, to_world};
+use atlascraft_core::preview::{Picture, SEA_COLOR, surface_color, water_color};
+use atlascraft_core::{Document, Placed, Scattered, Terrain, query, to_world};
 use craft_raster3d::{
     Camera, Limits, Material, Projection, RenderError, Scene, Vertex, linear_to_srgb,
     srgb_to_linear, try_render_cpu,
@@ -178,6 +178,29 @@ impl Mesh {
         }
     }
 
+    /// The model of a painted instance, or a box over its footprint.
+    fn instance(&mut self, instance: &Scattered, model: bool) {
+        let asset = &instance.kind.asset;
+        if !model {
+            let info = asset.info();
+            let top = instance.y + info.height * instance.scale;
+            let color = category_color(info.category);
+            self.prism(&instance.footprint(), instance.y, top, color);
+            return;
+        }
+        for triangle in asset.triangles() {
+            let corners = triangle.corners.map(|c| instance.to_world(c));
+            let [a, b, c] = corners;
+            let normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
+            let sun = Vec3::new(-1.0, 1.4, -1.0).normalize();
+            let light = 0.55 + 0.55 * normal.dot(sun).max(0.0);
+            let color = triangle
+                .color
+                .map(|c| (f32::from(c) * light).clamp(0.0, 255.0) as u8);
+            self.triangle(corners, color);
+        }
+    }
+
     /// The ground between `min` and `max`, one quad every `step` samples.
     fn terrain(&mut self, terrain: &Terrain, min: [i32; 2], max: [i32; 2], step: i32) {
         let cell = terrain.cell_size();
@@ -290,6 +313,20 @@ pub fn render(document: &Document, args: &ViewArgs) -> Result<(Picture, Value), 
             None => boxes += 1,
         }
         mesh.object(&placed, left.is_some());
+    }
+    for instance in document.instances() {
+        let left = budget.checked_sub(instance.kind.asset.triangles().len());
+        match left {
+            Some(left) => budget = left,
+            None => boxes += 1,
+        }
+        mesh.instance(&instance, left.is_some());
+    }
+    for quad in document.water_quads() {
+        let [a, b, c, d] = quad.map(|[x, y, z]| Vec3::new(x as f32, y as f32, z as f32));
+        let color = water_color(2.0);
+        mesh.triangle([a, b, c], color);
+        mesh.triangle([a, c, d], color);
     }
     // The sea reaches far enough to meet the horizon.
     let reach = (extent + distance).max(2000.0) as f32 * 20.0;

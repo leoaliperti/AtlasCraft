@@ -7,6 +7,7 @@ do that by hand first, see README.txt.
 """
 
 import json
+import math
 import os
 
 import unreal
@@ -50,6 +51,13 @@ def check_bounds(meshes, asset):
 
 def place(actors, meshes, instance):
     rotation = unreal.Rotator(roll=0.0, pitch=0.0, yaw=instance["yaw"])
+    if "up" in instance:
+        # Tilted with the ground: the shortest turn from straight up, after the yaw.
+        x, y, z = (instance["up"][axis] for axis in ("x", "y", "z"))
+        angle = math.degrees(math.acos(max(-1.0, min(1.0, z))))
+        axis = unreal.Vector(-y, x, 0.0)
+        tilt = unreal.MathLibrary.rotator_from_axis_and_angle(axis, angle)
+        rotation = unreal.MathLibrary.compose_rotators(rotation, tilt)
     for mesh in meshes:
         actor = actors.spawn_actor_from_object(mesh, vector(instance["location"]), rotation)
         actor.set_actor_scale3d(vector(instance["scale"]))

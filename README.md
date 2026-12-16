@@ -63,6 +63,10 @@ Without an open window that allows agents, or with `--headless`, the agent works
 ### Objects
 
 Agents place houses, trees, cars and other assets with `asset_list` and `object_place`, `object_move`, `object_rotate`, `object_delete` and `object_list`, alone or inside `batch`. Changes an object makes to the ground are undone when it is moved or deleted. New assets follow [docs/asset-format.md](docs/asset-format.md) (`asset_guide`) and are added with `asset_import`; a project embeds the assets it uses. The built-in library is `assets/library`, found beside the program or above it; `--library <dir>` or `ATLASCRAFT_LIBRARY` override it.
+### Water, forests and programmable brushes
+
+`river_add` carves a river along a line, with water that never runs uphill, and `lake_add` fills a closed basin; both are rules over the painted ground, so deleting them restores it. `brush_paint` scatters assets along a stroke with a preset: the built-in forests or one saved with `brush_preset_create`. `scatter_erase` removes what was painted. The desktop viewport does not draw water or painted instances yet; `render_top`, `render_view` and the exports do.
+
 ## Export
 
 ```sh

@@ -34,6 +34,24 @@ fn a_saved_map_reopens_within_a_centimetre() {
 }
 
 #[test]
+fn a_version_2_project_still_opens() {
+    let mut writer = Writer::new();
+    let chunk = vec![0; 128 * 128 * 4];
+    for (name, data) in [
+        (
+            "project.json",
+            &br#"{"format":"atlascraft-project","version":2,"settings":{"cell_size":1}}"#[..],
+        ),
+        ("chunks/0_0.bin", &chunk),
+        ("objects.json", br#"{"next_id":1,"objects":[]}"#),
+    ] {
+        writer.add(name, data, Compression::Deflated).unwrap();
+    }
+    let loaded = Document::from_bytes(&writer.finish().unwrap()).unwrap();
+    assert_eq!(loaded.terrain().height_at(10.0, 10.0), Some(0.0));
+}
+
+#[test]
 fn hostile_files_are_refused_without_panicking() {
     let manifest: &[u8] =
         br#"{"format":"atlascraft-project","version":1,"settings":{"cell_size":1}}"#;
@@ -59,10 +77,10 @@ fn hostile_files_are_refused_without_panicking() {
     ] {
         assert!(load(&[("project.json", manifest), (name, data)]).is_err());
     }
-    let newer: &[u8] = br#"{"format":"atlascraft-project","version":3}"#;
+    let newer: &[u8] = br#"{"format":"atlascraft-project","version":4}"#;
     assert!(matches!(
         load(&[("project.json", newer)]),
-        Err(ProjectError::Version(3))
+        Err(ProjectError::Version(4))
     ));
     assert!(load(&[("chunks/0_0.bin", &chunk)]).is_err());
 

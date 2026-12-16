@@ -1,11 +1,12 @@
 //! The `.atlas` project file: a ZIP with `project.json`, one `chunks/X_Z.bin` per chunk of
-//! painted terrain, `objects.json` and `assets/<id>/` for each asset the objects use. Version 1
-//! had no objects and is still read.
+//! painted terrain, `objects.json`, `water.json` (river and lake rules), `brushes.json` (saved
+//! presets), `scatter.json` and `scatter.bin` (painted instances) and `assets/<id>/` for each
+//! asset in use. Version 1 had no objects and version 2 nothing after them; both are still read.
 //!
 //! A chunk entry holds its samples row by row along X as little-endian `i32` centimetres, with
 //! `i32::MIN` for void. Files are untrusted: every size is limited and every value checked.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,15 +17,26 @@ use serde::{Deserialize, Serialize};
 use crate::asset::{
     Asset, Category, MAX_ASSETS, MAX_DESCRIPTION_BYTES, MAX_MODEL_BYTES, is_valid_id,
 };
-use crate::document::MAX_ASSET_BYTES;
+use crate::document::{MAX_ASSET_BYTES, Parts};
 use crate::object::{MAX_OBJECTS, Object};
+use crate::scatter::{Align, Kind, MAX_SCATTERED, Preset, Stored, builtin_presets};
 use crate::terrain::{
     CHUNK_LEN, CHUNK_SAMPLES, Chunk, ChunkKey, MAX_CHUNKS, MAX_COORDINATE, MAX_HEIGHT, Terrain,
 };
+use crate::water::{Lake, MAX_LAKES, MAX_RIVERS, River};
 use crate::{Document, Settings};
 
 const FORMAT: &str = "atlascraft-project";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+const WATER: &str = "water.json";
+const MAX_WATER_BYTES: u64 = 8 * 1024 * 1024;
+const BRUSHES: &str = "brushes.json";
+const MAX_BRUSHES_BYTES: u64 = 1024 * 1024;
+const KINDS: &str = "scatter.json";
+const MAX_KINDS_BYTES: u64 = 4 * 1024 * 1024;
+const SCATTER: &str = "scatter.bin";
+/// Kind, x, z, yaw and scale of one instance, little-endian.
+const RECORD: usize = 14;
 const OBJECTS: &str = "objects.json";
 const MAX_OBJECTS_BYTES: u64 = 4 * 1024 * 1024;
 const MANIFEST: &str = "project.json";
@@ -82,6 +94,37 @@ struct StoredObject {
     position: [f64; 2],
     yaw: f64,
     adapt_terrain: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredWater {
+    rivers: Vec<River>,
+    lakes: Vec<Lake>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredBrushes {
+    presets: Vec<Preset>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredKinds {
+    kinds: Vec<StoredKind>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredKind {
+    preset: String,
+    asset: String,
+    align: Align,
+    avoid_water: bool,
+    avoid_objects: bool,
 }
 
 /// The asset id and file of an entry under `assets/`.
@@ -90,11 +133,22 @@ fn asset_entry(name: &str) -> Option<(&str, &str)> {
     (is_valid_id(id) && matches!(file, "asset.json" | "model.glb")).then_some((id, file))
 }
 
-/// Builds the objects from their stored form and the embedded files, using every asset.
+/// What a project stores beside the painted ground, as read.
+#[derive(Default)]
+struct Read {
+    objects: Option<StoredObjects>,
+    water: StoredWater,
+    brushes: StoredBrushes,
+    kinds: StoredKinds,
+    scatter: Vec<u8>,
+}
+
+/// Builds the contents from their stored form and the embedded files, using every asset.
 fn restore(
+    read: Read,
     stored: &StoredObjects,
     files: &BTreeMap<(String, String), Vec<u8>>,
-) -> Result<Vec<Object>, ProjectError> {
+) -> Result<Parts, ProjectError> {
     let invalid = |what: &str| ProjectError::Entry(what.to_owned());
     let mut assets = BTreeMap::new();
     for ((id, file), json) in files {
@@ -147,12 +201,86 @@ fn restore(
             position: object.position,
             yaw: object.yaw,
             adapt_terrain: object.adapt_terrain,
+            preset: object.preset.clone(),
         });
     }
-    if used.len() != assets.len() {
-        return Err(invalid("assets no object uses"));
+
+    let StoredWater { rivers, lakes } = read.water;
+    if rivers.len() > MAX_RIVERS || lakes.len() > MAX_LAKES {
+        return Err(invalid(WATER));
     }
-    Ok(objects)
+    let max_level = f64::from(MAX_HEIGHT);
+    let mut fresh = |id: u64| ids.insert(id) && id < stored.next_id;
+    for river in &rivers {
+        if river.validate().is_err() || !fresh(river.id) {
+            return Err(invalid(WATER));
+        }
+    }
+    for lake in &lakes {
+        let inside = lake.point.iter().all(|p| p.abs() <= MAX_COORDINATE)
+            && f64::from(lake.level).abs() <= max_level;
+        if !inside || !fresh(lake.id) {
+            return Err(invalid(WATER));
+        }
+    }
+
+    let mut names: BTreeSet<String> = builtin_presets().into_iter().map(|p| p.name).collect();
+    for preset in &read.brushes.presets {
+        if preset.validate().is_err() || !names.insert(preset.name.clone()) {
+            return Err(invalid(BRUSHES));
+        }
+    }
+
+    let mut kinds = Vec::new();
+    for kind in read.kinds.kinds {
+        used.insert(kind.asset.clone());
+        let asset = assets
+            .get(&kind.asset)
+            .filter(|a| a.info().category != Category::Foundations)
+            .map(Arc::clone)
+            .ok_or_else(|| invalid(KINDS))?;
+        kinds.push(Kind {
+            preset: kind.preset,
+            asset,
+            align: kind.align,
+            avoid_water: kind.avoid_water,
+            avoid_objects: kind.avoid_objects,
+        });
+    }
+    let mut scatter: BTreeMap<(i32, i32), Vec<Stored>> = BTreeMap::new();
+    let (records, rest) = read.scatter.as_chunks::<RECORD>();
+    if !rest.is_empty() || records.len() > MAX_SCATTERED {
+        return Err(invalid(SCATTER));
+    }
+    let limit = (MAX_COORDINATE * 1.01 * 100.0) as u32;
+    for &[k0, k1, x0, x1, x2, x3, z0, z1, z2, z3, y0, y1, s0, s1] in records {
+        let instance = Stored {
+            kind: u16::from_le_bytes([k0, k1]),
+            x: i32::from_le_bytes([x0, x1, x2, x3]),
+            z: i32::from_le_bytes([z0, z1, z2, z3]),
+            yaw: u16::from_le_bytes([y0, y1]),
+            scale: u16::from_le_bytes([s0, s1]),
+        };
+        if usize::from(instance.kind) >= kinds.len()
+            || instance.x.unsigned_abs() > limit
+            || instance.z.unsigned_abs() > limit
+        {
+            return Err(invalid(SCATTER));
+        }
+        scatter.entry(instance.cell()).or_default().push(instance);
+    }
+    if used.len() != assets.len() {
+        return Err(invalid("assets nothing uses"));
+    }
+    Ok(Parts {
+        objects,
+        rivers,
+        lakes,
+        presets: read.brushes.presets,
+        kinds,
+        scatter,
+        next_id: stored.next_id,
+    })
 }
 
 fn chunk_name((x, z): ChunkKey) -> String {
@@ -243,15 +371,53 @@ impl Document {
                     position: o.position,
                     yaw: o.yaw,
                     adapt_terrain: o.adapt_terrain,
+                    preset: o.preset.clone(),
                 })
                 .collect(),
         };
         let json = serde_json::to_vec(&stored)?;
         writer.add(OBJECTS, &json, Compression::Deflated)?;
+        let water = StoredWater {
+            rivers: self.rivers().cloned().collect(),
+            lakes: self.lakes().cloned().collect(),
+        };
+        let json = serde_json::to_vec(&water)?;
+        writer.add(WATER, &json, Compression::Deflated)?;
+        let brushes = StoredBrushes {
+            presets: self.presets().cloned().collect(),
+        };
+        let json = serde_json::to_vec(&brushes)?;
+        writer.add(BRUSHES, &json, Compression::Deflated)?;
+        // Only the kinds in use are written, numbered anew.
+        let mut numbers: HashMap<*const Kind, u16> = HashMap::new();
+        let mut kinds = StoredKinds::default();
+        let mut records = Vec::with_capacity(self.instance_count() * RECORD);
+        for (instance, kind) in self.stored_instances() {
+            let number = *numbers.entry(Arc::as_ptr(kind)).or_insert_with(|| {
+                kinds.kinds.push(StoredKind {
+                    preset: kind.preset.clone(),
+                    asset: kind.asset.id().to_owned(),
+                    align: kind.align,
+                    avoid_water: kind.avoid_water,
+                    avoid_objects: kind.avoid_objects,
+                });
+                // There are no more kinds than the map has numbers for.
+                (kinds.kinds.len() - 1) as u16
+            });
+            records.extend(number.to_le_bytes());
+            records.extend(instance.x.to_le_bytes());
+            records.extend(instance.z.to_le_bytes());
+            records.extend(instance.yaw.to_le_bytes());
+            records.extend(instance.scale.to_le_bytes());
+        }
+        let json = serde_json::to_vec(&kinds)?;
+        writer.add(KINDS, &json, Compression::Deflated)?;
+        writer.add(SCATTER, &records, Compression::Deflated)?;
         // Only the assets in use are embedded.
         let assets: BTreeMap<&str, &Arc<Asset>> = self
             .objects()
             .flat_map(|o| std::iter::once(&o.asset).chain(&o.foundation))
+            .chain(self.live_kinds().map(|k| &k.asset))
             .map(|a| (a.id(), a))
             .collect();
         for (id, asset) in assets {
@@ -269,11 +435,15 @@ impl Document {
             return Err(ProjectError::TooLarge);
         }
         let limits = Limits {
-            max_entries: (MAX_CHUNKS + 2 * MAX_ASSETS) as u64 + 2,
+            max_entries: (MAX_CHUNKS + 2 * MAX_ASSETS) as u64 + 6,
             max_total_bytes: (MAX_CHUNKS * CHUNK_BYTES + MAX_ASSET_BYTES) as u64
                 + MAX_ASSETS as u64 * MAX_DESCRIPTION_BYTES
                 + MAX_MANIFEST_BYTES
-                + MAX_OBJECTS_BYTES,
+                + MAX_OBJECTS_BYTES
+                + MAX_WATER_BYTES
+                + MAX_BRUSHES_BYTES
+                + MAX_KINDS_BYTES
+                + (MAX_SCATTERED * RECORD) as u64,
         };
         let mut archive = Archive::open(bytes, limits)?;
         if archive.has_duplicate_names() {
@@ -292,7 +462,7 @@ impl Document {
         }
         let manifest: Manifest = serde_json::from_slice(&json)?;
         let mut terrain = Terrain::new(manifest.settings.cell_size.into());
-        let mut stored = None;
+        let mut read = Read::default();
         let mut files = BTreeMap::new();
         let mut asset_bytes = 0;
         for index in 0..archive.len() {
@@ -308,7 +478,26 @@ impl Document {
                 let data = archive
                     .read(&name, MAX_OBJECTS_BYTES)?
                     .ok_or_else(invalid)?;
-                stored = Some(serde_json::from_slice::<StoredObjects>(&data)?);
+                read.objects = Some(serde_json::from_slice::<StoredObjects>(&data)?);
+                continue;
+            }
+            let extra = match name.as_str() {
+                WATER => Some(MAX_WATER_BYTES),
+                BRUSHES => Some(MAX_BRUSHES_BYTES),
+                KINDS => Some(MAX_KINDS_BYTES),
+                SCATTER => Some((MAX_SCATTERED * RECORD) as u64),
+                _ => None,
+            };
+            if manifest.version >= 3
+                && let Some(limit) = extra
+            {
+                let data = archive.read(&name, limit)?.ok_or_else(invalid)?;
+                match name.as_str() {
+                    WATER => read.water = serde_json::from_slice(&data)?,
+                    BRUSHES => read.brushes = serde_json::from_slice(&data)?,
+                    KINDS => read.kinds = serde_json::from_slice(&data)?,
+                    _ => read.scatter = data,
+                }
                 continue;
             }
             if manifest.version >= 2
@@ -333,7 +522,7 @@ impl Document {
             let chunk = decode(&data).ok_or_else(invalid)?;
             terrain.replace(key, Some(Arc::new(chunk)));
         }
-        let stored = match stored {
+        let stored = match read.objects.take() {
             Some(stored) => stored,
             None if manifest.version == 1 => StoredObjects {
                 next_id: 1,
@@ -341,8 +530,7 @@ impl Document {
             },
             None => return Err(ProjectError::Entry(OBJECTS.to_owned())),
         };
-        let objects = restore(&stored, &files)?;
-        Self::from_parts(manifest.settings, terrain, objects, stored.next_id)
-            .ok_or(ProjectError::TooLarge)
+        let parts = restore(read, &stored, &files)?;
+        Self::from_parts(manifest.settings, terrain, parts).ok_or(ProjectError::TooLarge)
     }
 }

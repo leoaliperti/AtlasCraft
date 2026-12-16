@@ -30,11 +30,14 @@ const ALLOW: &str = "allow_agents";
 /// Longest request line.
 const MAX_LINE: usize = 4 * 1024 * 1024;
 /// The tools that only look, which stay usable while the user is asked something.
-const LOOKING: [&str; 9] = [
+const LOOKING: [&str; 12] = [
     "asset_list",
     "asset_guide",
     "asset_import",
     "object_list",
+    "river_list",
+    "lake_list",
+    "brush_preset_list",
     "map_summary",
     "map_heights",
     "render_top",

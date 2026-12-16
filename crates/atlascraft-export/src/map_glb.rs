@@ -4,9 +4,8 @@
 use std::collections::BTreeMap;
 
 use atlascraft_core::Document;
-use craft_mesh::{
-    Corner, Limits, Material, Mesh, Node, Part, Scene, TextureRef, Trs, gltf, no_external,
-};
+use craft_mesh::{Corner, Material, Mesh, Node, Part, Scene, TextureRef, Trs, gltf, no_external};
+use glam::{DQuat, DVec3};
 
 use crate::ground::{Ground, MATERIALS};
 use crate::scene::{self, Contents, without_uv};
@@ -156,7 +155,7 @@ fn build(document: &Document, ground: &Ground) -> Result<(Scene, u32), EncodeErr
 
     let (min, max) = scene::area(ground, ground.cells);
     let Contents { instances, models } = scene::contents(document, min, max)?;
-    let limits = Limits::default();
+    let limits = scene::limits();
     let mut loaded = BTreeMap::new();
     for (id, model) in &models {
         let model = gltf::read(&model.glb, &limits, &mut no_external)?;
@@ -172,10 +171,13 @@ fn build(document: &Document, ground: &Ground) -> Result<(Scene, u32), EncodeErr
             children: node.children.iter().map(|c| c + base).collect(),
             ..node.clone()
         }));
-        let (sin, cos) = (instance.yaw.to_radians() / 2.0).sin_cos();
+        let turn = DQuat::from_rotation_y(instance.yaw.to_radians());
+        let tilt = instance.up.map_or(DQuat::IDENTITY, |up| {
+            DQuat::from_rotation_arc(DVec3::Y, DVec3::from(up).normalize())
+        });
         let trs = Trs {
             translation: instance.position,
-            rotation: [0.0, sin, 0.0, cos],
+            rotation: (tilt * turn).to_array(),
             scale: instance.scale,
         };
         scene.roots.push(scene.nodes.len());
@@ -199,11 +201,7 @@ pub(crate) fn export<E: std::error::Error + 'static>(
         return Err(ExportError::TooLarge("one GLB file cannot hold this area"));
     }
     let (scene, stride) = build(document, ground)?;
-    let limits = Limits {
-        max_nodes: 1_000_000,
-        ..Limits::default()
-    };
-    let bytes = gltf::write_glb(&scene, &limits).map_err(EncodeError::from)?;
+    let bytes = gltf::write_glb(&scene, &scene::limits()).map_err(EncodeError::from)?;
     out.file("map.glb", &bytes)?;
     if stride > 1 {
         out.report.notes.push(format!(

@@ -4,21 +4,32 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use crate::object::Object;
+use crate::scatter::{Preset, Stored};
 use crate::terrain::{CHUNK_LEN, Chunk, ChunkKey};
+use crate::water::{Lake, River};
 
 /// Default memory the undo and redo steps may use.
 pub(crate) const DEFAULT_BUDGET: usize = 256 * 1024 * 1024;
 
-/// Painted chunks and objects to put back; `None` means it did not exist.
+/// Painted chunks, objects, water, presets and instance squares to put back; `None` means it did not exist.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Step {
     pub(crate) chunks: BTreeMap<ChunkKey, Option<Arc<Chunk>>>,
     pub(crate) objects: BTreeMap<u64, Option<Arc<Object>>>,
+    pub(crate) rivers: BTreeMap<u64, Option<Arc<River>>>,
+    pub(crate) lakes: BTreeMap<u64, Option<Arc<Lake>>>,
+    pub(crate) presets: BTreeMap<String, Option<Arc<Preset>>>,
+    pub(crate) scatter: BTreeMap<(i32, i32), Option<Arc<Vec<Stored>>>>,
 }
 
 impl Step {
     fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.objects.is_empty()
+        self.chunks.is_empty()
+            && self.objects.is_empty()
+            && self.rivers.is_empty()
+            && self.lakes.is_empty()
+            && self.presets.is_empty()
+            && self.scatter.is_empty()
     }
 }
 
@@ -31,8 +42,26 @@ fn bytes(step: &Step) -> usize {
             heights + size_of::<(ChunkKey, Option<Arc<Chunk>>)>()
         })
         .sum();
+    let rivers: usize = step
+        .rivers
+        .values()
+        .flatten()
+        .map(|river| river.points.len() * size_of::<[f64; 2]>())
+        .sum();
+    let water = (step.rivers.len() + step.lakes.len()) * size_of::<(u64, River)>();
+    let scatter: usize = step
+        .scatter
+        .values()
+        .flatten()
+        .map(|list| list.len() * size_of::<Stored>())
+        .sum();
     // Assets are shared with the map and the library.
-    chunks + step.objects.len() * size_of::<(u64, Object)>()
+    chunks
+        + step.objects.len() * size_of::<(u64, Object)>()
+        + rivers
+        + water
+        + scatter
+        + step.presets.len() * size_of::<(String, Preset)>()
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +103,18 @@ impl History {
                 }
                 for (id, object) in before.objects {
                     group.objects.entry(id).or_insert(object);
+                }
+                for (id, river) in before.rivers {
+                    group.rivers.entry(id).or_insert(river);
+                }
+                for (id, lake) in before.lakes {
+                    group.lakes.entry(id).or_insert(lake);
+                }
+                for (name, preset) in before.presets {
+                    group.presets.entry(name).or_insert(preset);
+                }
+                for (key, list) in before.scatter {
+                    group.scatter.entry(key).or_insert(list);
                 }
             }
             None => self.push(before),

@@ -1,15 +1,28 @@
-//! What stands on the ground: objects, their foundations and the water, with their models.
+//! What stands on the ground: objects, their foundations, painted instances and the water, with
+//! their models.
 
 use std::collections::BTreeMap;
 
+use atlascraft_core::water::Quad;
 use atlascraft_core::{Asset, Document};
 use craft_mesh::{AlphaMode, Corner, Limits, Material, Mesh, Part, Scene, gltf};
 
 use crate::EncodeError;
 use crate::ground::{Ground, SEA_SURFACE};
 
-/// Asset id of the water surface. Asset ids cannot hold a dash, so no asset has this one.
+/// Asset ids of the water surfaces. Asset ids cannot hold a dash, so no asset has these.
 pub(crate) const WATER: &str = "sea-water";
+pub(crate) const INLAND_WATER: &str = "inland-water";
+
+/// The limits for models written and read here: river and lake meshes may be large.
+pub(crate) fn limits() -> Limits {
+    Limits {
+        max_vertices: 8_000_000,
+        max_triangles: 4_000_000,
+        max_nodes: 1_000_000,
+        ..Limits::default()
+    }
+}
 
 /// One placed model, in AtlasCraft coordinates.
 pub(crate) struct Instance {
@@ -19,6 +32,9 @@ pub(crate) struct Instance {
     pub(crate) yaw: f64,
     /// Scale along the model's own x, y and z.
     pub(crate) scale: [f64; 3],
+    /// Where the model's up points, for instances tilted with the ground. The tilt is the
+    /// shortest turn from +Y to it, applied after the yaw.
+    pub(crate) up: Option<[f64; 3]>,
 }
 
 /// A model file and the box around it, in glTF coordinates.
@@ -45,22 +61,25 @@ impl Model {
         }
     }
 
-    /// A flat square of side 1 around the origin, facing up.
-    fn water() -> Result<Self, EncodeError> {
+    /// A water surface made of quads, at least one.
+    fn water(name: &str, quads: &[Quad]) -> Result<Self, EncodeError> {
+        let mut low = [f64::MAX; 3];
+        let mut high = [f64::MIN; 3];
+        for corner in quads.iter().flatten() {
+            for axis in 0..3 {
+                low[axis] = low[axis].min(corner[axis]);
+                high[axis] = high[axis].max(corner[axis]);
+            }
+        }
         let mesh = Mesh {
-            name: WATER.to_owned(),
-            positions: vec![
-                [-0.5, 0.0, -0.5],
-                [-0.5, 0.0, 0.5],
-                [0.5, 0.0, 0.5],
-                [0.5, 0.0, -0.5],
-            ],
-            normals: vec![[0.0, 1.0, 0.0]; 4],
+            name: name.to_owned(),
+            positions: quads.iter().flatten().copied().collect(),
+            normals: vec![[0.0, 1.0, 0.0]; 4 * quads.len()],
             parts: vec![Part {
                 material: Some(0),
-                corners: [0, 1, 2, 0, 2, 3]
-                    .map(|i| without_uv(Corner::all(i)))
-                    .to_vec(),
+                corners: (0..quads.len() as u32)
+                    .flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| without_uv(Corner::all(4 * q + i))))
+                    .collect(),
                 ..Part::default()
             }],
             ..Mesh::default()
@@ -75,9 +94,9 @@ impl Model {
         };
         let scene = Scene::from_meshes(vec![mesh], vec![material]);
         Ok(Self {
-            glb: gltf::write_glb(&scene, &Limits::default())?,
-            low: [-0.5, 0.0, -0.5],
-            high: [0.5, 0.0, 0.5],
+            glb: gltf::write_glb(&scene, &limits())?,
+            low,
+            high,
         })
     }
 }
@@ -116,6 +135,7 @@ pub(crate) fn contents(
             position: [object.position[0], f64::from(placed.y), object.position[1]],
             yaw: object.yaw,
             scale: [1.0; 3],
+            up: None,
         });
         if let Some(block) = placed.foundation.filter(|f| f.depth > 0.0) {
             let id = block.asset.id();
@@ -132,10 +152,48 @@ pub(crate) fn contents(
                     f64::from(block.depth),
                     f64::from(block.size[1]),
                 ],
+                up: None,
             });
         }
     }
-    models.insert(WATER.to_owned(), Model::water()?);
+    for (number, painted) in document.instances().enumerate() {
+        let asset = &painted.kind.asset;
+        let id = asset.id();
+        models
+            .entry(id.to_owned())
+            .or_insert_with(|| Model::of(asset));
+        let [x, z] = painted.position;
+        instances.push(Instance {
+            name: format!("{id}_p{number}"),
+            asset: id.to_owned(),
+            position: [x, f64::from(painted.y), z],
+            yaw: painted.yaw,
+            scale: [f64::from(painted.scale); 3],
+            up: (painted.up.y < 0.9999).then(|| painted.up.to_array().map(f64::from)),
+        });
+    }
+    let inland = document.water_quads();
+    if !inland.is_empty() {
+        models.insert(
+            INLAND_WATER.to_owned(),
+            Model::water(INLAND_WATER, &inland)?,
+        );
+        instances.push(Instance {
+            name: "rivers_and_lakes".to_owned(),
+            asset: INLAND_WATER.to_owned(),
+            position: [0.0; 3],
+            yaw: 0.0,
+            scale: [1.0; 3],
+            up: None,
+        });
+    }
+    let square = [[
+        [-0.5, 0.0, -0.5],
+        [-0.5, 0.0, 0.5],
+        [0.5, 0.0, 0.5],
+        [0.5, 0.0, -0.5],
+    ]];
+    models.insert(WATER.to_owned(), Model::water(WATER, &square)?);
     instances.push(Instance {
         name: "sea".to_owned(),
         asset: WATER.to_owned(),
@@ -146,6 +204,7 @@ pub(crate) fn contents(
         ],
         yaw: 0.0,
         scale: [max[0] - min[0], 1.0, max[1] - min[1]],
+        up: None,
     });
     Ok(Contents { instances, models })
 }

@@ -316,4 +316,57 @@ mod tests {
         assert!(output.join("map.glb").is_file());
         assert_eq!(run(&args, "").0, 1, "a full folder needs --overwrite");
     }
+
+    #[test]
+    fn an_agent_adds_water_and_paints_a_forest_through_the_tools() {
+        let base = folders("nature");
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/library");
+        // The server finds the built-in library from the test executable, inside the repository.
+        assert!(library.is_dir());
+        let results = mcp(
+            &base,
+            &[
+                (
+                    "brush_stroke",
+                    json!({"mode": "flatten", "radius": 60, "hardness": 0.9, "height": 5, "points": [[0, 0]]}),
+                ),
+                (
+                    "river_add",
+                    json!({"points": [[-30, -15], [30, -15]], "width": 6, "depth": 1.5}),
+                ),
+                (
+                    "brush_preset_create",
+                    json!({"name": "rocks", "assets": [{"asset": "rock"}], "density": 3, "align": "slope"}),
+                ),
+                (
+                    "brush_paint",
+                    json!({"preset": "rocks", "points": [[0, 10]], "radius": 15, "seed": 4}),
+                ),
+                ("lake_add", json!({"point": [0, 20], "level": 9})),
+                ("brush_preset_list", json!({})),
+                ("river_list", json!({})),
+                ("render_top", json!({"size": 128})),
+                ("render_view", json!({"width": 96, "height": 64})),
+                ("map_save", json!({"path": "nature.atlas"})),
+                ("scatter_erase", json!({"points": [[0, 10]], "radius": 30})),
+                ("map_summary", json!({})),
+            ],
+        );
+        let text = |i: usize| {
+            results[i]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let data = |i: usize| serde_json::from_str::<Value>(&text(i)).unwrap();
+        for (i, result) in results.iter().enumerate() {
+            assert_eq!(result["isError"] == true, i == 4, "call {i}: {result}");
+        }
+        assert!(text(4).contains("leak"), "{}", text(4));
+        assert!(data(1)["id"].as_u64().is_some());
+        assert!(data(3)["painted"][0]["instances"].as_u64().unwrap() > 0);
+        assert!(data(5)["on_map"][0]["instances_shown"].as_u64().unwrap() > 0);
+        assert_eq!(data(11)["instances"], 0);
+        assert_eq!(data(11)["rivers"], 1);
+    }
 }

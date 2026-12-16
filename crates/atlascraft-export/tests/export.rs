@@ -70,6 +70,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rivers_and_painted_instances_are_exported() {
+        let mut map = island();
+        map.execute(&Command::RiverAdd {
+            points: vec![[-30.0, -10.0], [30.0, 10.0]],
+            width: 5.0,
+            depth: 1.0,
+        })
+        .unwrap();
+        map.execute(&Command::BrushPaint {
+            preset: "forest_palm".to_owned(),
+            points: vec![[5.0, 20.0]],
+            radius: 12.0,
+            seed: 0,
+        })
+        .unwrap();
+        let painted = map.instances().count();
+        assert!(painted > 0);
+        for format in [Format::Unity, Format::Unreal] {
+            let files = files(&map, format, 129);
+            assert!(files.contains_key("models/inland-water.glb"));
+            let manifest: Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+            let instances = manifest["instances"].as_array().unwrap();
+            let of = |prefix: &str| {
+                instances
+                    .iter()
+                    .filter(|i| i["asset"].as_str().unwrap().starts_with(prefix))
+                    .count()
+            };
+            assert_eq!(of("tree_palm") + of("bush"), painted);
+            assert_eq!(of("inland"), 1);
+        }
+        let whole = files(&map, Format::Glb, 129);
+        let text = String::from_utf8_lossy(&whole["map.glb"]);
+        assert!(text.contains("rivers_and_lakes") && text.contains("tree_palm_p"));
+    }
+
     /// Sample points that tell north from south and east from west: the hill, its mirror images,
     /// the house and open ground.
     const PROBES: [[i32; 2]; 6] = [[30, -20], [-30, -20], [30, 20], [-20, 30], [0, 0], [17, -9]];

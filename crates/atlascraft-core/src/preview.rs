@@ -18,6 +18,13 @@ pub struct Picture {
     pub grid_spacing: f64,
 }
 
+/// sRGB colour of river or lake water `depth` metres deep.
+pub fn water_color(depth: f32) -> [u8; 3] {
+    let t = (depth / 6.0).clamp(0.0, 1.0);
+    [(96.0, 40.0), (164.0, 96.0), (204.0, 164.0)]
+        .map(|(shallow, deep)| (shallow + (deep - shallow) * t) as u8)
+}
+
 /// sRGB colour of the ground at `height` metres with surface `normal`, lit from the north-west.
 pub fn surface_color(height: f32, normal: Vec3) -> [u8; 3] {
     // (height, colour) stops; the colour is interpolated between them.
@@ -68,6 +75,7 @@ pub fn top_down(
     max: [f64; 2],
     width: u32,
     height: u32,
+    water: Option<&Terrain>,
 ) -> Picture {
     let cell = f64::from(terrain.cell_size());
     let scale = [
@@ -89,7 +97,10 @@ pub fn top_down(
                     iz.div_euclid(step),
                     (cell * f64::from(step)) as f32,
                 );
-                surface_color(h, normal)
+                match water.and_then(|w| w.sample(ix, iz)) {
+                    Some(level) if level > h => water_color(level - h),
+                    _ => surface_color(h, normal),
+                }
             });
             rgb.extend(color);
         }
@@ -249,7 +260,7 @@ mod tests {
     #[test]
     fn land_and_empty_sea_appear_where_they_are() {
         let terrain = demo::hills(64, 3);
-        let picture = top_down(&terrain, [0.0, 0.0], [128.0, 64.0], 128, 64);
+        let picture = top_down(&terrain, [0.0, 0.0], [128.0, 64.0], 128, 64, None);
         assert_eq!(picture.rgb.len(), 128 * 64 * 3);
         let pixel = |x: usize, y: usize| picture.rgb.get((y * 128 + x) * 3..(y * 128 + x) * 3 + 3);
         // Away from grid lines and labels: the east half was never painted.

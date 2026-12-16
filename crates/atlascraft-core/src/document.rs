@@ -10,7 +10,12 @@ use crate::brush::{self, Tail};
 use crate::command::{Command, CommandError, Stroke, within};
 use crate::history::{DEFAULT_BUDGET, History, Step};
 use crate::object::{self, Layer, MAX_COVERED_SAMPLES, MAX_OBJECTS, Object, Placed, Site, Solid};
+use crate::scatter::{self, Cells, Kind, PaintReport, Preset};
 use crate::terrain::{CHUNK_LEN, CHUNK_SAMPLES, Chunk, ChunkKey, MAX_COORDINATE, Terrain};
+use crate::water::{self, Bed, Fill, Lake, River};
+
+mod plan;
+mod scattering;
 
 /// Most bytes of the models of the assets used on one map.
 pub(crate) const MAX_ASSET_BYTES: usize = 128 * 1024 * 1024;
@@ -63,12 +68,24 @@ pub struct Changes {
     pub remesh: BTreeSet<ChunkKey>,
     /// Objects that were added, altered, removed or came to stand at another height.
     pub objects: BTreeSet<u64>,
+    /// Rivers, lakes or the water surface changed.
+    pub water: bool,
+    /// Painted instances were added or removed.
+    pub instances: bool,
+    /// Brush presets were saved or deleted.
+    pub presets: bool,
+    /// What a paint command did; on its own it is no change.
+    pub painted: Option<PaintReport>,
 }
 
 impl Changes {
     /// Whether the map is the same as before.
     pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty() && self.objects.is_empty()
+        self.chunks.is_empty()
+            && self.objects.is_empty()
+            && !self.water
+            && !self.instances
+            && !self.presets
     }
 
     /// Notes the difference between two versions of a chunk. Returns false if they are equal.
@@ -134,10 +151,24 @@ pub struct Document {
     settings: Settings,
     /// The hand-painted ground.
     base: Terrain,
-    /// The ground with the objects' layers over it, sharing the untouched chunks with `base`.
+    /// The painted ground with the river beds cut into it.
+    carved: Terrain,
+    /// `carved` with the objects' layers over it. Both share untouched chunks with `base`.
     effective: Terrain,
+    /// Height of river and lake water per sample, derived.
+    water: Terrain,
+    rivers: BTreeMap<u64, Arc<River>>,
+    beds: BTreeMap<u64, Arc<Bed>>,
+    lakes: BTreeMap<u64, Arc<Lake>>,
+    fills: BTreeMap<u64, Arc<Fill>>,
+    presets: BTreeMap<String, Arc<Preset>>,
+    /// What instances share; only ever appended to.
+    kinds: Vec<Arc<Kind>>,
+    /// Instances of each kind.
+    counts: Vec<usize>,
+    scatter: Cells,
     objects: BTreeMap<u64, Arc<Object>>,
-    /// Derived from `base` and `objects`.
+    /// Derived from `carved` and `objects`.
     sites: BTreeMap<u64, Site>,
     next_id: u64,
     library: Arc<Library>,
@@ -161,8 +192,18 @@ impl Document {
     pub(crate) fn from_terrain(settings: Settings, terrain: Terrain) -> Self {
         Self {
             settings,
+            carved: terrain.clone(),
             effective: terrain.clone(),
+            water: Terrain::new(settings.cell_size.into()),
             base: terrain,
+            rivers: BTreeMap::new(),
+            beds: BTreeMap::new(),
+            lakes: BTreeMap::new(),
+            fills: BTreeMap::new(),
+            presets: BTreeMap::new(),
+            kinds: Vec::new(),
+            counts: Vec::new(),
+            scatter: BTreeMap::new(),
             objects: BTreeMap::new(),
             sites: BTreeMap::new(),
             next_id: 1,
@@ -172,23 +213,41 @@ impl Document {
         }
     }
 
-    /// A loaded map. Returns `None` if the objects exceed what a map may hold.
-    pub(crate) fn from_parts(
-        settings: Settings,
-        terrain: Terrain,
-        objects: Vec<Object>,
-        next_id: u64,
-    ) -> Option<Self> {
+    /// A loaded map. Returns `None` if its contents exceed what a map may hold.
+    pub(crate) fn from_parts(settings: Settings, terrain: Terrain, parts: Parts) -> Option<Self> {
         let mut document = Self::from_terrain(settings, terrain);
-        // Checked first: working out too many objects would take very long.
-        if !document.fits(objects.iter()) {
+        // Checked first: working out too much would take very long.
+        let assets = parts.kinds.iter().map(|k| &k.asset);
+        let cell = document.base.cell_size();
+        let instances: usize = parts.scatter.values().map(|list| list.len()).sum();
+        if !document.fits(parts.objects.iter(), assets)
+            || !water::rivers_fit(cell, parts.rivers.iter())
+            || parts.lakes.len() > water::MAX_LAKES
+            || parts.presets.len() > scatter::MAX_PRESETS
+            || instances > scatter::MAX_SCATTERED
+        {
             return None;
         }
         let mut step = Step::default();
-        for object in objects {
+        for object in parts.objects {
             step.objects.insert(object.id, Some(Arc::new(object)));
         }
-        document.next_id = next_id;
+        for river in parts.rivers {
+            step.rivers.insert(river.id, Some(Arc::new(river)));
+        }
+        for lake in parts.lakes {
+            step.lakes.insert(lake.id, Some(Arc::new(lake)));
+        }
+        for preset in parts.presets {
+            step.presets
+                .insert(preset.name.clone(), Some(Arc::new(preset)));
+        }
+        for (key, list) in parts.scatter {
+            step.scatter.insert(key, Some(Arc::new(list)));
+        }
+        document.counts = vec![0; parts.kinds.len()];
+        document.kinds = parts.kinds.into_iter().map(Arc::new).collect();
+        document.next_id = parts.next_id;
         document.swap(step);
         Some(document)
     }
@@ -208,7 +267,46 @@ impl Document {
         &self.effective
     }
 
-    /// The hand-painted ground, without what the objects do to it.
+    /// Height of the water of rivers and lakes: a cell has water if its four samples do, and it
+    /// shows where it is above the ground. The sea is not part of this.
+    pub fn water(&self) -> &Terrain {
+        &self.water
+    }
+
+    /// The water surface as quads, for drawing and export.
+    pub fn water_quads(&self) -> Vec<water::Quad> {
+        water::quads(&self.water, &self.effective)
+    }
+
+    /// The rivers in the order of their ids.
+    pub fn rivers(&self) -> impl Iterator<Item = &River> {
+        self.rivers.values().map(|r| &**r)
+    }
+
+    /// The water surface along a river, from the source to the mouth.
+    pub fn river_profile(&self, id: u64) -> Option<&[water::Station]> {
+        self.beds.get(&id).map(|bed| bed.profile.as_slice())
+    }
+
+    /// The lakes in the order of their ids.
+    pub fn lakes(&self) -> impl Iterator<Item = &Lake> {
+        self.lakes.values().map(|l| &**l)
+    }
+
+    /// Why a lake holds no water, as the ground is now.
+    pub fn lake_problem(&self, id: u64) -> Option<&water::LakeProblem> {
+        self.fills.get(&id)?.problem.as_ref()
+    }
+
+    /// Area of the flooded ground of a lake in square metres.
+    pub fn lake_area(&self, id: u64) -> f64 {
+        let cell = f64::from(self.base.cell_size());
+        self.fills
+            .get(&id)
+            .map_or(0.0, |fill| fill.flooded as f64 * cell * cell)
+    }
+
+    /// The hand-painted ground, without what rivers and objects do to it.
     pub fn base_terrain(&self) -> &Terrain {
         &self.base
     }
@@ -255,6 +353,7 @@ impl Document {
         for placed in self.placements() {
             object::solids(&placed, &mut solids);
         }
+        self.instance_solids(&mut solids);
         solids
     }
 
@@ -265,6 +364,11 @@ impl Document {
             .values()
             .flat_map(|o| std::iter::once(&o.asset).chain(&o.foundation))
             .find(|a| a.id() == id)
+            .or_else(|| {
+                self.live_kinds()
+                    .map(|kind| &kind.asset)
+                    .find(|a| a.id() == id)
+            })
             .or_else(|| self.library.get(id))
     }
 
@@ -279,11 +383,23 @@ impl Document {
                 let (id, object) = self.plan(command)?;
                 let mut step = Step::default();
                 step.objects.insert(id, object);
-                let (before, changes) = self.swap(step);
-                self.history.record(before);
+                let changes = self.commit(step);
                 self.next_id = self.next_id.max(id + 1);
                 changes
             }
+            Command::RiverAdd { .. }
+            | Command::RiverDelete { .. }
+            | Command::LakeAdd { .. }
+            | Command::LakeDelete { .. }
+            | Command::BrushPresetCreate(_)
+            | Command::BrushPresetDelete { .. }
+            | Command::ScatterErase { .. } => self.edit(command)?,
+            Command::BrushPaint {
+                preset,
+                points,
+                radius,
+                seed,
+            } => self.paint(preset, points, *radius, *seed)?,
             Command::BeginGroup => {
                 if !self.history.begin_group() {
                     return Err(CommandError::GroupOpen);
@@ -323,7 +439,7 @@ impl Document {
     /// [`Document::execute`] would refuse, and any other kind of command.
     pub fn preview(&self, command: &Command) -> Result<Preview, CommandError> {
         let (id, object) = self.plan(command)?;
-        let site = object.as_ref().map(|o| object::site(&self.base, o));
+        let site = object.as_ref().map(|o| object::site(&self.carved, o));
         let mut dirty = BTreeSet::new();
         for layer in [self.sites.get(&id), site.as_ref()]
             .into_iter()
@@ -346,7 +462,7 @@ impl Document {
         let mut terrain = self.effective.clone();
         let mut changes = Changes::default();
         for key in dirty {
-            let chunk = object::compose(&self.base, key, &layers);
+            let chunk = object::compose(&self.carved, key, &layers);
             let old = self.effective.chunk(key).map(|c| &**c);
             if changes.compare(key, old, chunk.as_deref()) {
                 terrain.replace(key, chunk);
@@ -410,6 +526,7 @@ impl Document {
                     position: position(*at)?,
                     yaw: turn(*yaw)?,
                     adapt_terrain: *adapt_terrain,
+                    preset: None,
                 }
             }
             Command::ObjectMove {
@@ -435,14 +552,27 @@ impl Document {
             _ => return Err(CommandError::OutOfRange("command")),
         };
         let others = self.objects().filter(|o| o.id != object.id);
-        if !self.fits(others.chain(std::iter::once(&object))) {
+        let painted = self.live_kinds().map(|k| &k.asset);
+        if !self.fits(others.chain(std::iter::once(&object)), painted) {
             return Err(CommandError::TooManyObjects);
         }
         Ok((object.id, Some(Arc::new(object))))
     }
 
-    /// Whether these objects are within the limits of one map.
-    fn fits<'a>(&self, objects: impl Iterator<Item = &'a Object>) -> bool {
+    /// Records a change and applies it.
+    fn commit(&mut self, step: Step) -> Changes {
+        let (before, changes) = self.swap(step);
+        self.history.record(before);
+        changes
+    }
+
+    /// Whether these objects, and the assets of the instances beside them, are within the limits
+    /// of one map.
+    fn fits<'a>(
+        &self,
+        objects: impl Iterator<Item = &'a Object>,
+        painted: impl Iterator<Item = &'a Arc<Asset>>,
+    ) -> bool {
         let cell = self.base.cell_size();
         let (mut count, mut samples) = (0usize, 0u64);
         let mut assets = BTreeMap::new();
@@ -452,6 +582,9 @@ impl Document {
             for asset in std::iter::once(&object.asset).chain(&object.foundation) {
                 assets.insert(asset.id(), asset.model().len());
             }
+        }
+        for asset in painted {
+            assets.insert(asset.id(), asset.model().len());
         }
         count <= MAX_OBJECTS
             && samples <= MAX_COVERED_SAMPLES
@@ -491,13 +624,11 @@ impl Document {
         }
     }
 
-    /// Puts the chunk and object versions of `step` into the map and brings the effective terrain
-    /// up to date. Returns the versions they replaced, leaving out what did not differ.
+    /// Puts the versions of `step` into the map and brings everything derived up to date.
+    /// Returns the versions they replaced, leaving out what did not differ.
     fn swap(&mut self, step: Step) -> (Step, Changes) {
         let mut replaced = Step::default();
         let mut changes = Changes::default();
-        // Effective chunks that may be out of date.
-        let mut dirty = BTreeSet::new();
         let mut painted = BTreeSet::new();
         for (key, chunk) in step.chunks {
             let old = self.base.chunk(key).cloned();
@@ -507,9 +638,155 @@ impl Document {
                 painted.insert(key);
             }
         }
-        dirty.extend(painted.iter().copied());
         changes.chunks.extend(painted.iter().copied());
 
+        for (name, preset) in step.presets {
+            let old = self.presets.get(&name).cloned();
+            if old == preset {
+                continue;
+            }
+            match preset {
+                Some(preset) => self.presets.insert(name.clone(), preset),
+                None => self.presets.remove(&name),
+            };
+            replaced.presets.insert(name, old);
+            changes.presets = true;
+        }
+
+        for (key, list) in step.scatter {
+            let old = self.scatter.get(&key).cloned();
+            if old == list {
+                continue;
+            }
+            let tally = |counts: &mut Vec<usize>, list: &[scatter::Stored], add: bool| {
+                for instance in list {
+                    if let Some(count) = counts.get_mut(usize::from(instance.kind)) {
+                        *count = if add { *count + 1 } else { *count - 1 };
+                    }
+                }
+            };
+            if let Some(old) = &old {
+                tally(&mut self.counts, old, false);
+            }
+            match list {
+                Some(list) => {
+                    tally(&mut self.counts, &list, true);
+                    self.scatter.insert(key, list);
+                }
+                None => {
+                    self.scatter.remove(&key);
+                }
+            }
+            replaced.scatter.insert(key, old);
+            changes.instances = true;
+        }
+
+        // River beds come first: they decide the ground that lakes and objects stand on.
+        let mut carve = painted.clone();
+        let mut wet = BTreeSet::new();
+        let mut shaped = BTreeSet::new();
+        for (id, river) in step.rivers {
+            let old = self.rivers.get(&id).cloned();
+            if old == river {
+                continue;
+            }
+            if let Some(bed) = self.beds.remove(&id) {
+                carve.extend(bed.chunks.keys().copied());
+                wet.extend(bed.chunks.keys().copied());
+            }
+            match river {
+                Some(river) => {
+                    let bed = water::bed(&self.base, &river);
+                    carve.extend(bed.chunks.keys().copied());
+                    wet.extend(bed.chunks.keys().copied());
+                    self.beds.insert(id, Arc::new(bed));
+                    self.rivers.insert(id, river);
+                    shaped.insert(id);
+                }
+                None => {
+                    self.rivers.remove(&id);
+                }
+            }
+            replaced.rivers.insert(id, old);
+            changes.water = true;
+        }
+        for (id, bed) in &mut self.beds {
+            let stale = !shaped.contains(id) && !bed.reads.is_disjoint(&painted);
+            if let Some(river) = self.rivers.get(id).filter(|_| stale) {
+                carve.extend(bed.chunks.keys().copied());
+                wet.extend(bed.chunks.keys().copied());
+                *bed = Arc::new(water::bed(&self.base, river));
+                carve.extend(bed.chunks.keys().copied());
+                wet.extend(bed.chunks.keys().copied());
+            }
+        }
+        // Chunks whose ground under the objects changed.
+        let mut ground = BTreeSet::new();
+        for &key in &carve {
+            let chunk = water::carve(&self.base, key, self.beds.values());
+            let old = self.carved.chunk(key).cloned();
+            if differing(old.as_deref(), chunk.as_deref()).is_some() {
+                ground.insert(key);
+            }
+            self.carved.replace(key, chunk);
+        }
+        wet.extend(ground.iter().copied());
+
+        let mut filled = BTreeSet::new();
+        for (id, lake) in step.lakes {
+            let old = self.lakes.get(&id).cloned();
+            if old == lake {
+                continue;
+            }
+            if let Some(fill) = self.fills.remove(&id) {
+                wet.extend(fill.water.keys().copied());
+            }
+            match lake {
+                Some(lake) => {
+                    let fill = water::fill(&self.carved, &lake);
+                    wet.extend(fill.water.keys().copied());
+                    self.fills.insert(id, Arc::new(fill));
+                    self.lakes.insert(id, lake);
+                    filled.insert(id);
+                }
+                None => {
+                    self.lakes.remove(&id);
+                }
+            }
+            replaced.lakes.insert(id, old);
+            changes.water = true;
+        }
+        for (id, fill) in &mut self.fills {
+            let stale = !filled.contains(id) && !fill.reads.is_disjoint(&ground);
+            if let Some(lake) = self.lakes.get(id).filter(|_| stale) {
+                wet.extend(fill.water.keys().copied());
+                *fill = Arc::new(water::fill(&self.carved, lake));
+                wet.extend(fill.water.keys().copied());
+            }
+        }
+        for key in wet {
+            let bodies = self
+                .beds
+                .values()
+                .filter_map(|bed| bed.chunks.get(&key).map(|c| &c.1))
+                .chain(self.fills.values().filter_map(|f| f.water.get(&key)));
+            let chunk = water::surface(&self.carved, key, bodies);
+            let old = self.water.chunk(key).cloned();
+            if differing(old.as_deref(), chunk.as_deref()).is_some() {
+                self.water.replace(key, chunk);
+                changes.water = true;
+                // Water is drawn with the chunk it belongs to and reaches into the one before.
+                for dz in -1..=0 {
+                    for dx in -1..=0 {
+                        changes.remesh.insert((key.0 + dx, key.1 + dz));
+                    }
+                }
+            }
+        }
+
+        // Effective chunks that may be out of date.
+        let mut dirty = ground.clone();
+        dirty.extend(painted.iter().copied());
         for (id, object) in step.objects {
             let old = self.objects.get(&id).cloned();
             if old == object {
@@ -520,7 +797,7 @@ impl Document {
             }
             match object {
                 Some(object) => {
-                    let site = object::site(&self.base, &object);
+                    let site = object::site(&self.carved, &object);
                     dirty.extend(layer_chunks(&site));
                     self.sites.insert(id, site);
                     self.objects.insert(id, object);
@@ -533,15 +810,15 @@ impl Document {
             changes.objects.insert(id);
         }
         // Painting under an object moves it and reshapes what it does to the ground.
-        if !painted.is_empty() {
+        if !ground.is_empty() {
             for (id, site) in &mut self.sites {
-                if !site.reads.chunks().any(|key| painted.contains(&key)) {
+                if !site.reads.chunks().any(|key| ground.contains(&key)) {
                     continue;
                 }
                 let Some(object) = self.objects.get(id) else {
                     continue;
                 };
-                let new = object::site(&self.base, object);
+                let new = object::site(&self.carved, object);
                 if new != *site {
                     dirty.extend(layer_chunks(site));
                     dirty.extend(layer_chunks(&new));
@@ -557,7 +834,7 @@ impl Document {
             .filter_map(|s| s.layer.as_ref())
             .collect();
         for key in dirty {
-            let chunk = object::compose(&self.base, key, &layers);
+            let chunk = object::compose(&self.carved, key, &layers);
             let old = self.effective.chunk(key).cloned();
             if changes.compare(key, old.as_deref(), chunk.as_deref()) {
                 self.effective.replace(key, chunk);
@@ -579,4 +856,16 @@ impl Document {
         }
         (replaced, changes)
     }
+}
+
+/// Everything of a project besides its settings and painted ground.
+#[derive(Default)]
+pub(crate) struct Parts {
+    pub(crate) objects: Vec<Object>,
+    pub(crate) rivers: Vec<River>,
+    pub(crate) lakes: Vec<Lake>,
+    pub(crate) presets: Vec<Preset>,
+    pub(crate) kinds: Vec<Kind>,
+    pub(crate) scatter: BTreeMap<(i32, i32), Vec<scatter::Stored>>,
+    pub(crate) next_id: u64,
 }
