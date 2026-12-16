@@ -1047,7 +1047,7 @@ fn map_access(agents: &Agents) -> Access {
     }
 }
 
-/// Lets the user keep or take back what agents changed, in a bar above the map.
+/// Lets the user accept or take back what agents changed, in a bar above the map.
 fn agent_bar(ui: &mut Ui, shell: &mut Shell) {
     let count = shell.session.agent_changes();
     if count == 0 {
@@ -1055,29 +1055,43 @@ fn agent_bar(ui: &mut Ui, shell: &mut Shell) {
     }
     let t = &shell.translator;
     let title = format!("{} ({count})", t.t("Agent changes"));
-    let (keep, revert) = (t.t("Keep").to_owned(), t.t("Revert").to_owned());
+    let accept = t.t("Accept").to_owned();
+    let revert = t.t("Undo agent changes").to_owned();
+    let blocked = t.t("First undo your later edits (Ctrl+Z)").to_owned();
     let enabled = !shell.files.busy();
+    let can_revert = shell.session.can_revert_agent_changes();
     let mut answer = None;
-    Bar::new(title.clone(), BarKind::Options).show(ui, |ui, _| {
-        ui.add_enabled_ui(enabled, |ui| {
-            ui.horizontal(|ui| {
-                Text::new(title.clone()).show(ui);
-                if Button::new(keep.clone()).show(ui).clicked() {
-                    answer = Some(true);
-                }
+    Bar::new(title.clone(), BarKind::Options)
+        .wrap()
+        .show(ui, |ui, _| {
+            if !enabled {
+                ui.disable();
+            }
+            Text::new(title.clone()).show(ui);
+            if Button::new(accept.clone()).show(ui).clicked() {
+                answer = Some(true);
+            }
+            ui.add_enabled_ui(can_revert, |ui| {
                 if Button::new(revert.clone()).show(ui).clicked() {
                     answer = Some(false);
                 }
             });
+            if !can_revert {
+                Text::new(blocked.clone()).show(ui);
+            }
         });
-    });
     match answer {
         Some(true) => shell.session.keep_agent_changes(),
         Some(false) => {
-            if let Err(error) = shell.session.revert_agent_changes() {
-                let refused = shell.translator.t("Could not revert");
-                let why = nature::explain(&shell.translator, &error);
-                shell.files.message = Some(format!("{refused}: {why}"));
+            // As with undo: what is being dragged or turned is dropped.
+            shell.view.cancel_gesture();
+            match shell.session.revert_agent_changes() {
+                Ok(()) => shell.files.message = None,
+                Err(error) => {
+                    let refused = shell.translator.t("Could not undo the agent changes");
+                    let why = nature::explain(&shell.translator, &error);
+                    shell.files.message = Some(format!("{refused}: {why}"));
+                }
             }
         }
         None => return,

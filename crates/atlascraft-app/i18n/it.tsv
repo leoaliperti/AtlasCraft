@@ -26,9 +26,10 @@
 	last call	ultima chiamata
 	Allow agents	Consenti agenti
 	Agent changes	Modifiche dell’agent
-	Keep	Mantieni
-	Revert	Annulla
-	Could not revert	Impossibile annullare
+	Accept	Accetta
+	Undo agent changes	Annulla modifiche dell’agent
+	First undo your later edits (Ctrl+Z)	Prima annulla le tue modifiche successive (Ctrl+Z)
+	Could not undo the agent changes	Impossibile annullare le modifiche dell’agent
 	Raise	Alza
 	Lower	Abbassa
 	Smooth	Smussa

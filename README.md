@@ -161,7 +161,7 @@ atlascraft-cli mcp --automation-read-root <folder> --automation-write-root <fold
 
 Agents can create, open and save maps, paint terrain, place and import assets, build water, vegetation and roads, export, and look at the result (`render_top`, `render_view`, and `camera_view` for what you see in the window).
 
-To let the agent work on the map you have open, turn on **Allow agents** in the window. It is off by default and remembered. Changes appear at once, each batch is one undo step, and a bar offers **Keep** or **Revert**. The agent can undo only its own latest changes and cannot discard your unsaved work. The app listens on the local machine only, with a new token each time, kept in a file only you can read.
+To let the agent work on the map you have open, turn on **Allow agents** in the window. It is off by default and remembered. Changes appear at once, each batch is one undo step, and a bar offers **Accept** or **Undo agent changes** for everything agents changed since you last accepted, with an orange outline around that area. If you edit after the agent, undoing its changes waits until you have undone your own later edits. The agent can undo only its own latest changes and cannot discard your unsaved work. The app listens on the local machine only, with a new token each time, kept in a file only you can read.
 
 Without a window that allows agents, or with `--headless`, the agent works on a map of its own.
 

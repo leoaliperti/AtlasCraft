@@ -1,5 +1,6 @@
 //! AtlasCraft desktop application.
 
+mod agent_area;
 mod agents;
 mod app;
 mod asset_panel;

@@ -15,6 +15,7 @@ use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
 use glam::{Vec2, Vec3};
 
+use crate::agent_area::Area;
 use crate::brush::Brush;
 use crate::i18n::Translator;
 use crate::nature::{Drawing, Kind, Settings, explain};
@@ -25,6 +26,8 @@ use crate::reshape::{self, Element, Press, Reshape};
 use crate::session::{Erase, Session};
 use crate::way::{self, Ghost};
 
+/// The outline of agent changes.
+const AGENT_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 160, 30);
 /// Radians of orbit per point of pointer movement.
 const ORBIT_SPEED: f32 = 0.006;
 /// Zoom strength per point of wheel movement.
@@ -494,6 +497,9 @@ impl MapView {
                 square,
             });
         self.draw(ui, rect, outline);
+        if let Some(area) = session.agent_area() {
+            self.draw_area(ui, rect, session, area);
+        }
         if roads {
             self.draw_roads(ui, rect, session);
         }
@@ -780,6 +786,35 @@ impl MapView {
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, id, radius)| (id, radius))
+    }
+
+    /// The outline of where agent changes wait to be accepted, laid on the ground.
+    fn draw_area(&self, ui: &Ui, rect: Rect, session: &Session, area: Area) {
+        /// Pieces per side, so that the outline follows the ground.
+        const PIECES: u32 = 48;
+        let screen = self.projector(rect, session.terrain());
+        let painter = ui.painter_at(rect);
+        let stroke = egui::Stroke::new(2.5, AGENT_COLOR);
+        let Area {
+            min: [x0, z0],
+            max: [x1, z1],
+        } = area;
+        let corners = [[x0, z0], [x1, z0], [x1, z1], [x0, z1], [x0, z0]];
+        for side in corners.windows(2) {
+            let &[a, b] = side else { continue };
+            let points: Vec<Option<Pos2>> = (0..=PIECES)
+                .map(|piece| {
+                    let t = f64::from(piece) / f64::from(PIECES);
+                    screen([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+                })
+                .collect();
+            for pair in points.windows(2) {
+                // A piece behind the camera has no place on screen.
+                if let &[Some(from), Some(to)] = pair {
+                    painter.line_segment([from, to], stroke);
+                }
+            }
+        }
     }
 
     /// The circle of the roundabout under the pointer or selected, red if it is refused.

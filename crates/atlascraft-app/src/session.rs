@@ -7,6 +7,7 @@ use atlascraft_core::{
     Changes, ChunkKey, Command, CommandError, Document, Mode, PaintReport, ProjectError, Terrain,
 };
 
+use crate::agent_area::{Area, Watch};
 use crate::brush::Brush;
 
 /// What the viewport has to upload before the next picture.
@@ -57,6 +58,15 @@ struct ActiveStroke {
     last: Option<[f64; 2]>,
 }
 
+/// One step of the history, as far as agents are concerned.
+#[derive(Clone, Copy, Debug)]
+struct Author {
+    /// An agent change that the user has not accepted yet.
+    pending: bool,
+    /// Where an agent's change happened.
+    area: Option<Area>,
+}
+
 pub struct Session {
     document: Document,
     path: Option<PathBuf>,
@@ -68,10 +78,11 @@ pub struct Session {
     stale: Stale,
     /// Commands come from an agent.
     agent: bool,
-    /// One entry per undo step, then per redo step: whether it is an agent change that the user
-    /// has not kept yet. The last entry is the next step to apply.
-    undo_authors: Vec<bool>,
-    redo_authors: Vec<bool>,
+    /// One entry per undo step, then per redo step. The last entry is the next step to apply.
+    undo_authors: Vec<Author>,
+    redo_authors: Vec<Author>,
+    /// The map as the open group of an agent found it.
+    watch: Option<Box<Watch>>,
     /// Whether the open group changed anything, and the revision before it.
     group_changed: bool,
     group_revision: u64,
@@ -96,6 +107,7 @@ impl Session {
             agent: false,
             undo_authors: Vec::new(),
             redo_authors: Vec::new(),
+            watch: None,
             group_changed: false,
             group_revision: 0,
         }
@@ -163,24 +175,48 @@ impl Session {
         self.agent = agent;
     }
 
-    /// How many agent changes are on top of the history, waiting to be kept or reverted. A change
-    /// of the user on top of them keeps them.
+    /// How many agent changes wait to be accepted or undone, including those under later
+    /// changes of the user.
     pub fn agent_changes(&self) -> usize {
-        self.undo_authors.iter().rev().take_while(|a| **a).count()
+        self.undo_authors.iter().filter(|a| a.pending).count()
+    }
+
+    /// Where the waiting agent changes are.
+    pub fn agent_area(&self) -> Option<Area> {
+        self.undo_authors
+            .iter()
+            .filter(|a| a.pending)
+            .filter_map(|a| a.area)
+            .reduce(Area::union)
+    }
+
+    /// Whether all waiting agent changes are on top of the history. A later change of the user
+    /// blocks them until the user undoes it: undoing them first would take the user's work too.
+    pub fn can_revert_agent_changes(&self) -> bool {
+        let on_top = self.undo_authors.iter().rev().take_while(|a| a.pending);
+        let on_top = on_top.count();
+        on_top > 0 && on_top == self.agent_changes()
     }
 
     pub fn keep_agent_changes(&mut self) {
-        self.undo_authors.fill(false);
-        self.redo_authors.fill(false);
+        for author in self.undo_authors.iter_mut().chain(&mut self.redo_authors) {
+            author.pending = false;
+        }
     }
 
-    /// Takes the pending agent changes back. The user can redo them; an agent cannot.
+    /// Takes all waiting agent changes back, or none of them if
+    /// [`Self::can_revert_agent_changes`] says no. The user can redo them; an agent cannot.
     pub fn revert_agent_changes(&mut self) -> Result<(), CommandError> {
         self.end_stroke();
+        if !self.can_revert_agent_changes() {
+            return Ok(());
+        }
         for _ in 0..self.agent_changes() {
             self.undo()?;
         }
-        self.redo_authors.fill(false);
+        for author in &mut self.redo_authors {
+            author.pending = false;
+        }
         Ok(())
     }
 
@@ -192,8 +228,8 @@ impl Session {
             _ => None,
         };
         match top {
-            Some(false) => Err(
-                "that change was made or kept by the user; only the user can undo or redo it"
+            Some(author) if !author.pending => Err(
+                "that change was made or accepted by the user; only the user can undo or redo it"
                     .to_owned(),
             ),
             _ => Ok(()),
@@ -210,17 +246,30 @@ impl Session {
         if !changes.is_empty() {
             self.revision += 1;
             self.group_changed = true;
+            if let Some(watch) = &mut self.watch {
+                watch.note(&changes);
+            }
         }
         match command {
             Command::BeginGroup => {
                 (self.group_changed, self.group_revision) = (false, self.revision);
+                self.watch = self.agent.then(|| Box::new(Watch::new(&self.document)));
             }
             // Every edit of the app comes in a group, which is one undo step if it changed any.
-            Command::EndGroup if self.group_changed => {
-                self.undo_authors.push(self.agent);
-                self.redo_authors.clear();
+            Command::EndGroup => {
+                let watch = self.watch.take();
+                if self.group_changed {
+                    self.undo_authors.push(Author {
+                        pending: self.agent,
+                        area: watch.and_then(|watch| watch.area(&self.document)),
+                    });
+                    self.redo_authors.clear();
+                }
             }
-            Command::RollbackGroup => self.revision = self.group_revision,
+            Command::RollbackGroup => {
+                self.watch = None;
+                self.revision = self.group_revision;
+            }
             Command::Undo => self.redo_authors.extend(self.undo_authors.pop()),
             Command::Redo => self.undo_authors.extend(self.redo_authors.pop()),
             _ => {}
@@ -448,6 +497,7 @@ mod tests {
         agent_edit(&mut session);
         agent_edit(&mut session);
         assert_eq!(session.agent_changes(), 2);
+        assert!(session.can_revert_agent_changes());
         assert!(session.undo().is_ok());
         assert_eq!(session.agent_changes(), 1);
         assert!(session.redo().is_ok());
@@ -458,11 +508,45 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_the_user_keeps_the_agents() {
+    fn a_later_change_of_the_user_blocks_the_undo_until_it_is_undone() {
         let mut session = Session::new(Document::default());
         agent_edit(&mut session);
-        drag(&mut session);
-        assert_eq!(session.agent_changes(), 0);
+        assert!(
+            session
+                .edit(&Command::Stroke(
+                    Brush::default().stroke(vec![[300.0, 0.0]], false)
+                ))
+                .is_ok()
+        );
+        agent_edit(&mut session);
+        assert_eq!(session.agent_changes(), 2);
+        assert!(!session.can_revert_agent_changes());
+        assert!(session.revert_agent_changes().is_ok());
+        assert_eq!(session.agent_changes(), 2);
+        assert!(session.terrain().height_at(20.0, 0.0).is_some());
+        // The newer agent change, then the user's.
+        assert!(session.undo().is_ok());
+        assert!(session.undo().is_ok());
+        assert!(session.can_revert_agent_changes());
+        assert!(session.revert_agent_changes().is_ok());
+        assert_eq!(session.terrain().chunks().count(), 0);
+    }
+
+    #[test]
+    fn the_marked_area_holds_what_agents_changed_and_is_not_yet_accepted() {
+        let mut session = Session::new(Document::default());
+        let far = Brush::default().stroke(vec![[300.0, 0.0]], false);
+        assert!(session.edit(&Command::Stroke(far)).is_ok());
+        assert_eq!(session.agent_area(), None);
+        agent_edit(&mut session);
+        let area = session.agent_area();
+        assert!(area.is_some_and(|a| a.contains([20.0, 0.0]) && !a.contains([300.0, 0.0])));
+        assert!(session.undo().is_ok());
+        assert_eq!(session.agent_area(), None);
+        assert!(session.redo().is_ok());
+        assert_eq!(session.agent_area(), area);
+        session.keep_agent_changes();
+        assert_eq!(session.agent_area(), None);
     }
 
     #[test]
