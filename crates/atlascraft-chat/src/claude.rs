@@ -3,23 +3,19 @@
 //! The flags are those of `claude --help`. The control messages (permissions, interrupt, model)
 //! follow the official Claude Agent SDK, which speaks them to the same CLI.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::process::{end, last_lines, lock};
 use crate::{ChatError, ChatSession, CommandLine, Decision, Event, Options, TurnOutcome};
-
-/// How long the CLI gets to end by itself after its input is closed.
-const STOP_GRACE: Duration = Duration::from_secs(2);
-/// How many of the last lines of stderr explain a failed exit.
-const STDERR_LINES: usize = 8;
 
 pub(crate) fn login_command(program: &Path) -> CommandLine {
     CommandLine {
@@ -63,10 +59,6 @@ struct State {
     /// Models asked for and not yet confirmed, by request id.
     models: HashMap<String, String>,
     interrupted: bool,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Shared {
@@ -238,15 +230,7 @@ impl ChatSession for Claude {
     fn stop(&mut self) {
         // Closing the input asks the CLI to end.
         lock(&self.shared.input).take();
-        let deadline = Instant::now() + STOP_GRACE;
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if matches!(self.child.try_wait(), Ok(None)) {
-            // Nothing more can be done if the process cannot be killed or waited for.
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        end(&mut self.child);
         // The reader is not joined: a process the CLI started may still hold its output.
         self.reader.take();
     }
@@ -256,20 +240,6 @@ impl Drop for Claude {
     fn drop(&mut self) {
         self.stop();
     }
-}
-
-fn last_lines(stream: impl Read) -> String {
-    let mut reader = BufReader::new(stream);
-    let mut lines = VecDeque::new();
-    let mut line = Vec::new();
-    while matches!(reader.read_until(b'\n', &mut line), Ok(read) if read > 0) {
-        if lines.len() == STDERR_LINES {
-            lines.pop_front();
-        }
-        lines.push_back(String::from_utf8_lossy(&line).into_owned());
-        line.clear();
-    }
-    lines.into_iter().collect::<String>().trim().to_owned()
 }
 
 fn read(stdout: impl Read, shared: &Shared, sender: &Sender<Event>, emit: &impl Fn(Event)) {

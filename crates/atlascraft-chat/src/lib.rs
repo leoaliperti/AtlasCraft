@@ -3,11 +3,13 @@
 //! AtlasCraft never reads, asks for or stores credentials. Signing in happens in the official
 //! CLI: [`Provider::login_command`] only names the command to run in a terminal.
 //!
-//! A [`ChatSession`] is polled for [`Event`]s. Only Claude Code is supported so far; codex and
-//! opencode can be added as further [`Provider`]s.
+//! A [`ChatSession`] is polled for [`Event`]s. Claude Code and Codex are supported; opencode can
+//! be added as a further [`Provider`].
 
 mod claude;
+mod codex;
 mod find;
+mod process;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -20,13 +22,47 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
     Claude,
+    Codex,
+}
+
+/// A model a provider offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// What [`Options::model`] and [`ChatSession::set_model`] take.
+    pub id: String,
+    pub name: String,
 }
 
 impl Provider {
+    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+
+    /// The name of the product.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
+    /// The models to choose from. For Codex this asks the CLI and blocks while it starts.
+    pub fn models(self, program: &Path, folder: &Path) -> Result<Vec<ModelChoice>, ChatError> {
+        match self {
+            // Claude Code takes these aliases and has no command that lists them.
+            Self::Claude => Ok(["Opus", "Sonnet", "Haiku"]
+                .map(|name| ModelChoice {
+                    id: name.to_lowercase(),
+                    name: name.to_owned(),
+                })
+                .into()),
+            Self::Codex => codex::models(program, folder),
+        }
+    }
+
     /// The installed CLI: from `PATH`, else from the usual install folders.
     pub fn find(self) -> Option<PathBuf> {
         match self {
             Self::Claude => find::program("claude"),
+            Self::Codex => find::program("codex"),
         }
     }
 
@@ -34,6 +70,7 @@ impl Provider {
     pub fn login_command(self, program: &Path) -> CommandLine {
         match self {
             Self::Claude => claude::login_command(program),
+            Self::Codex => codex::login_command(program),
         }
     }
 
@@ -42,6 +79,7 @@ impl Provider {
     pub fn logged_in(self, program: &Path, folder: &Path) -> Result<bool, ChatError> {
         match self {
             Self::Claude => claude::logged_in(program, folder),
+            Self::Codex => codex::logged_in(program, folder),
         }
     }
 
@@ -49,6 +87,7 @@ impl Provider {
     pub fn start(self, options: Options) -> Result<Box<dyn ChatSession>, ChatError> {
         match self {
             Self::Claude => Ok(Box::new(claude::Claude::start(options)?)),
+            Self::Codex => Ok(Box::new(codex::Codex::start(options)?)),
         }
     }
 }

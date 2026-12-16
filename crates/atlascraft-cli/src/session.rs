@@ -25,7 +25,7 @@ use crate::tools::{self, Backend, MAX_BATCH, MAX_GRID, MAX_REPEAT};
 use crate::view::{self, ViewError};
 
 #[derive(Debug, thiserror::Error)]
-enum ToolError {
+pub enum ToolError {
     #[error(transparent)]
     File(#[from] FileError),
     #[error(transparent)]
@@ -297,6 +297,49 @@ inside a read root, and call asset_import with that folder. Also checked: the lo
 (within 5 cm), the base is centred on x = z = 0, `height` matches the top of the model, the footprint \
 is a simple polygon of 3 to 32 points near the model, the model has no external files, and the files \
 are at most 64 KiB (asset.json) and 4 MiB (model.glb). Foundations have 1 500 triangles at most.\n";
+
+/// Adds the asset in `folder` to `library`, as the `asset_import` tool does and the desktop app
+/// does for its Import button. The folder must be named like the asset's id, and a foundation must
+/// be one the map already has. Returns the report of the asset. The caller gives the map the
+/// library once this succeeds.
+pub fn import_asset(
+    document: &Document,
+    library: &mut Arc<Library>,
+    files: &Files,
+    folder: &Path,
+) -> Result<Value, ToolError> {
+    let folder = files.readable(folder)?;
+    let json = files.read(&folder.join("asset.json"), MAX_DESCRIPTION_BYTES)?;
+    let model = files.read(&folder.join("model.glb"), MAX_MODEL_BYTES)?;
+    let asset = Asset::new(json, model)?;
+    if folder.file_name().and_then(|n| n.to_str()) != Some(asset.id()) {
+        return Err(AssetError(vec![format!(
+            "the folder must be named like the id {:?}",
+            asset.id()
+        )])
+        .into());
+    }
+    if let Some(foundation) = &asset.info().foundation
+        && document
+            .asset(foundation)
+            .is_none_or(|a| a.info().category != Category::Foundations)
+    {
+        return Err(CommandError::MissingFoundation(foundation.clone()).into());
+    }
+    let replaced = library.get(asset.id()).is_some();
+    let in_use = document.objects().any(|o| {
+        o.asset.id() == asset.id() || o.foundation.as_ref().is_some_and(|f| f.id() == asset.id())
+    });
+    let mut report = asset_json(&asset);
+    Arc::make_mut(library).insert(Arc::new(asset))?;
+    report["replaced"] = json!(replaced);
+    if in_use {
+        report["note"] = json!(
+            "objects on the map use this id and keep their version, as do new objects, until they are all deleted"
+        );
+    }
+    Ok(report)
+}
 
 fn asset_json(asset: &Asset) -> Value {
     let info = asset.info();
@@ -954,44 +997,8 @@ impl Call<'_> {
     }
 
     fn import(&mut self, args: &ImportArgs) -> Result<Reply, ToolError> {
-        let folder = self.files.readable(&args.path)?;
-        let json = self
-            .files
-            .read(&folder.join("asset.json"), MAX_DESCRIPTION_BYTES)?;
-        let model = self
-            .files
-            .read(&folder.join("model.glb"), MAX_MODEL_BYTES)?;
-        let asset = Asset::new(json, model)?;
-        if folder.file_name().and_then(|n| n.to_str()) != Some(asset.id()) {
-            return Err(AssetError(vec![format!(
-                "the folder must be named like the id {:?}",
-                asset.id()
-            )])
-            .into());
-        }
-        if let Some(foundation) = &asset.info().foundation
-            && self
-                .map
-                .document()
-                .asset(foundation)
-                .is_none_or(|a| a.info().category != Category::Foundations)
-        {
-            return Err(CommandError::MissingFoundation(foundation.clone()).into());
-        }
-        let replaced = self.library.get(asset.id()).is_some();
-        let in_use = self.map.document().objects().any(|o| {
-            o.asset.id() == asset.id()
-                || o.foundation.as_ref().is_some_and(|f| f.id() == asset.id())
-        });
-        let mut report = asset_json(&asset);
-        Arc::make_mut(self.library).insert(Arc::new(asset))?;
+        let report = import_asset(self.map.document(), self.library, self.files, &args.path)?;
         self.map.use_library(self.library);
-        report["replaced"] = json!(replaced);
-        if in_use {
-            report["note"] = json!(
-                "objects on the map use this id and keep their version, as do new objects, until they are all deleted"
-            );
-        }
         Ok(Reply::Data(json!({"imported": report})))
     }
 

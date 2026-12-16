@@ -1,5 +1,5 @@
-//! The Chat tab: a conversation with the Claude Code CLI the user installed and signed in to,
-//! which edits the open map through `atlascraft-cli mcp`.
+//! The Chat tab: a conversation with an agent CLI the user installed and signed in to, Claude
+//! Code or Codex, which edits the open map through `atlascraft-cli mcp`.
 //!
 //! The CLI is only reachable through [`atlascraft_chat`]: its output is read on a thread of the
 //! session, and the interface thread takes the events that have arrived.
@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use atlascraft_chat::{
-    ChatSession, Decision, Event, McpServer, Options, Provider, TurnOutcome, Waker,
+    ChatSession, Decision, Event, McpServer, ModelChoice, Options, Provider, TurnOutcome, Waker,
 };
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
@@ -53,26 +53,8 @@ enum Cli {
     Found {
         program: PathBuf,
         signed_in: Result<bool, String>,
+        models: Result<Vec<ModelChoice>, String>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Model {
-    Default,
-    Opus,
-    Sonnet,
-    Haiku,
-}
-
-impl Model {
-    fn alias(self) -> Option<&'static str> {
-        match self {
-            Self::Default => None,
-            Self::Opus => Some("opus"),
-            Self::Sonnet => Some("sonnet"),
-            Self::Haiku => Some("haiku"),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +98,7 @@ enum Item {
 pub struct ChatPanel {
     /// The app's own folder the CLI works in; `None` turns the chat off.
     folder: Option<PathBuf>,
+    provider: Provider,
     waker: Waker,
     cli: Cli,
     probe: Option<Receiver<Cli>>,
@@ -124,7 +107,8 @@ pub struct ChatPanel {
     session: Option<Box<dyn ChatSession>>,
     /// A turn is under way.
     running: bool,
-    model: Model,
+    /// The chosen model; `None` keeps the CLI's default.
+    model: Option<String>,
     /// The model the CLI last reported.
     model_in_use: Option<String>,
     /// The session has been told that the map tools are missing.
@@ -171,13 +155,14 @@ impl ChatPanel {
         let context = context.clone();
         let mut panel = Self {
             folder,
+            provider: Provider::Claude,
             waker: Arc::new(move || context.request_repaint()),
             cli: Cli::Checking,
             probe: None,
             terminal: None,
             session: None,
             running: false,
-            model: Model::Default,
+            model: None,
             model_in_use: None,
             tools_missing: false,
             draft: String::new(),
@@ -194,17 +179,28 @@ impl ChatPanel {
         };
         let (sender, receiver) = channel();
         let waker = Arc::clone(&self.waker);
+        let provider = self.provider;
         thread::spawn(move || {
-            let cli = match Provider::Claude.find() {
+            let cli = match provider.find() {
                 Some(program) => {
                     let signed_in = std::fs::create_dir_all(&folder)
                         .map_err(|error| error.to_string())
                         .and_then(|()| {
-                            Provider::Claude
+                            provider
                                 .logged_in(&program, &folder)
                                 .map_err(|error| error.to_string())
                         });
-                    Cli::Found { program, signed_in }
+                    let models = match signed_in {
+                        Ok(true) => provider
+                            .models(&program, &folder)
+                            .map_err(|error| error.to_string()),
+                        _ => Ok(Vec::new()),
+                    };
+                    Cli::Found {
+                        program,
+                        signed_in,
+                        models,
+                    }
                 }
                 None => Cli::Missing,
             };
@@ -245,6 +241,21 @@ impl ChatPanel {
         {
             self.apply(event, translator);
         }
+    }
+
+    /// `text` with the product name of the provider.
+    fn named(&self, text: &str) -> String {
+        text.replace("{name}", self.provider.name())
+    }
+
+    /// Changes the provider. The conversation belongs to the old one, so it ends.
+    fn choose(&mut self, provider: Provider) {
+        self.end();
+        self.items.clear();
+        self.provider = provider;
+        self.model = None;
+        self.terminal = None;
+        self.check();
     }
 
     fn end(&mut self) {
@@ -351,7 +362,7 @@ impl ChatPanel {
                 if let Cli::Found { signed_in, .. } = &mut self.cli {
                     *signed_in = Ok(false);
                 }
-                let error = translator.t("Claude Code is not signed in.").to_owned();
+                let error = self.named(translator.t("{name} is not signed in."));
                 self.items.push(Item::Error(error));
                 self.end();
             }
@@ -381,11 +392,11 @@ impl ChatPanel {
         std::fs::create_dir_all(folder).map_err(|error| failed(&error))?;
         let roots = std::slice::from_ref(folder);
         let mcp = McpServer::atlascraft(map_cli, roots, roots).map_err(|error| failed(&error))?;
-        Provider::Claude
+        self.provider
             .start(Options {
                 program: program.clone(),
                 folder: folder.clone(),
-                model: self.model.alias().map(str::to_owned),
+                model: self.model.clone(),
                 mcp: Some(mcp),
                 waker: Some(Arc::clone(&self.waker)),
             })
@@ -469,7 +480,7 @@ impl ChatPanel {
         let Some(session) = &mut self.session else {
             return;
         };
-        match self.model.alias() {
+        match &self.model {
             Some(model) => {
                 if let Err(error) = session.set_model(model) {
                     let what = translator.t("Could not change the model");
@@ -487,7 +498,7 @@ impl ChatPanel {
         let Some(folder) = &self.folder else {
             return;
         };
-        let command = Provider::Claude.login_command(program);
+        let command = self.provider.login_command(program);
         let (sender, receiver) = channel();
         let waker = Arc::clone(&self.waker);
         let opened = std::fs::create_dir_all(folder)
@@ -522,18 +533,20 @@ impl ChatPanel {
         let mut check = false;
         match &self.cli {
             Cli::Checking => {
-                ui.label(translator.t("Checking Claude Code…"));
+                ui.label(self.named(translator.t("Checking {name}…")));
             }
             Cli::Missing => {
-                ui.label(translator.t("Claude Code is not installed."));
+                ui.label(self.named(translator.t("{name} is not installed.")));
                 check = true;
             }
-            Cli::Found { program, signed_in } => match signed_in {
+            Cli::Found {
+                program, signed_in, ..
+            } => match signed_in {
                 Ok(true) => {
-                    ui.label(translator.t("Claude Code: signed in"));
+                    ui.label(self.named(translator.t("{name}: signed in")));
                 }
                 Ok(false) => {
-                    ui.label(translator.t("Claude Code: not signed in"));
+                    ui.label(self.named(translator.t("{name}: not signed in")));
                     connect = Some(program.clone());
                     check = true;
                 }
@@ -559,7 +572,7 @@ impl ChatPanel {
             }
         });
         if let Some(program) = connect {
-            let command = Provider::Claude.login_command(&program);
+            let command = self.provider.login_command(&program);
             let line = std::iter::once(command.program.as_os_str())
                 .chain(command.args.iter().map(std::ffi::OsString::as_os_str))
                 .map(|part| part.to_string_lossy())
@@ -576,6 +589,36 @@ impl ChatPanel {
         }
     }
 
+    fn show_models(&mut self, ui: &mut Ui, translator: &Translator) {
+        let mut entries = vec![Entry::new(None, translator.t("Default").to_owned())];
+        match &self.cli {
+            Cli::Found {
+                models: Ok(models), ..
+            } => entries.extend(
+                models
+                    .iter()
+                    .map(|model| Entry::new(Some(model.id.clone()), model.name.clone())),
+            ),
+            Cli::Found {
+                models: Err(error), ..
+            } => {
+                let what = translator.t("Could not list the models");
+                error_label(ui, &format!("{what}: {error}"));
+            }
+            _ => {}
+        }
+        let before = self.model.clone();
+        Select::new(
+            translator.t("Model").to_owned(),
+            Bind::bound(&mut self.model),
+            &entries,
+        )
+        .show(ui);
+        if self.model != before {
+            self.change_model(translator);
+        }
+    }
+
     /// Draws the tab.
     pub fn show(&mut self, ui: &mut Ui, access: &Access, translator: &Translator) -> Option<Ask> {
         // The shell measures the panel with a run of its own. The panel's width is fixed, and
@@ -587,24 +630,19 @@ impl ChatPanel {
             ui.label(translator.t("The chat is turned off in this run."));
             return None;
         }
-        self.show_cli(ui, translator);
-
-        let before = self.model;
-        let entries = [
-            Entry::new(Model::Default, translator.t("Default").to_owned()),
-            Entry::new(Model::Opus, "Opus".to_owned()),
-            Entry::new(Model::Sonnet, "Sonnet".to_owned()),
-            Entry::new(Model::Haiku, "Haiku".to_owned()),
-        ];
+        let mut provider = self.provider;
+        let entries = Provider::ALL.map(|each| Entry::new(each, each.name().to_owned()));
         Select::new(
-            translator.t("Model").to_owned(),
-            Bind::bound(&mut self.model),
+            translator.t("Provider").to_owned(),
+            Bind::bound(&mut provider),
             &entries,
         )
         .show(ui);
-        if self.model != before {
-            self.change_model(translator);
+        if provider != self.provider {
+            self.choose(provider);
         }
+        self.show_cli(ui, translator);
+        self.show_models(ui, translator);
         if let Some(model) = &self.model_in_use {
             let what = translator.t("Model in use");
             ui.label(RichText::new(format!("{what}: {model}")).weak());
@@ -669,7 +707,8 @@ impl ChatPanel {
                 self.stop(translator);
             }
             if self.running {
-                ui.label(RichText::new(translator.t("Claude is working…")).weak());
+                let working = self.named(translator.t("{name} is working…"));
+                ui.label(RichText::new(working).weak());
             }
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 self.show_items(ui, translator);
@@ -687,7 +726,7 @@ impl ChatPanel {
             .show(ui, |ui| {
                 for (index, item) in self.items.iter().enumerate() {
                     ui.push_id(index, |ui| {
-                        if let Some(allow) = show_item(ui, item, translator)
+                        if let Some(allow) = show_item(ui, item, self.provider, translator)
                             && let Item::Permission { id, .. } = item
                         {
                             answered = Some((id.clone(), allow));
@@ -713,7 +752,16 @@ fn error_label(ui: &mut Ui, text: &str) {
 }
 
 /// Draws one entry. Returns the user's answer to a permission request.
-fn show_item(ui: &mut Ui, item: &Item, translator: &Translator) -> Option<bool> {
+fn show_item(
+    ui: &mut Ui,
+    item: &Item,
+    provider: Provider,
+    translator: &Translator,
+) -> Option<bool> {
+    let agent = match provider {
+        Provider::Claude => "Claude",
+        Provider::Codex => "Codex",
+    };
     let mut allowed = None;
     match item {
         Item::User(text) => {
@@ -721,7 +769,7 @@ fn show_item(ui: &mut Ui, item: &Item, translator: &Translator) -> Option<bool> 
             wrapped(ui, text.as_str());
         }
         Item::Agent(text) => {
-            wrapped(ui, RichText::new("Claude").weak().small());
+            wrapped(ui, RichText::new(agent).weak().small());
             wrapped(ui, text.as_str());
         }
         Item::Tool {
@@ -747,7 +795,9 @@ fn show_item(ui: &mut Ui, item: &Item, translator: &Translator) -> Option<bool> 
             ..
         } => {
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                let asks = translator.t("Claude asks permission to use");
+                let asks = translator
+                    .t("{name} asks permission to use")
+                    .replace("{name}", agent);
                 wrapped(ui, format!("{asks} {tool}"));
                 wrapped(ui, RichText::new(input).monospace().small());
                 let state = match answer {

@@ -11,6 +11,9 @@
 	Send	Invia
 	Message	Messaggio
 	Import asset	Importa asset
+	Choose the asset folder	Scegli la cartella dell'asset
+	Imported asset	Asset importato
+	Could not import the asset	Impossibile importare l'asset
 	Status	Stato
 	Height	Quota
 	Viewport CPU time	Tempo CPU viewport
@@ -204,10 +207,10 @@
 	a branch does not reach the ring	un ramo non raggiunge l'anello
 	neighbouring roads are too close; use a larger radius	strade vicine troppo ravvicinate: usa un raggio più grande
 	no room for the splitter island; widen the opening	non c'è spazio per l'isola spartitraffico: allarga l'apertura
-	Checking Claude Code…	Controllo di Claude Code…
-	Claude Code is not installed.	Claude Code non è installato.
-	Claude Code: signed in	Claude Code: accesso eseguito
-	Claude Code: not signed in	Claude Code: accesso non eseguito
+	Checking {name}…	Controllo di {name}…
+	{name} is not installed.	{name} non è installato.
+	{name}: signed in	{name}: accesso eseguito
+	{name}: not signed in	{name}: accesso non eseguito
 	Could not check the sign-in	Impossibile controllare l’accesso
 	Check again	Ricontrolla
 	Or run this command in a terminal:	Oppure esegui questo comando in un terminale:
@@ -227,7 +230,7 @@
 	Stop	Ferma
 	Stopped.	Interrotto.
 	The answer failed	La risposta è fallita
-	Claude Code is not signed in.	Claude Code non ha un accesso attivo.
+	{name} is not signed in.	{name} non ha un accesso attivo.
 	The chat session ended.	La sessione di chat è terminata.
 	The chat session ended with an error	La sessione di chat è terminata con un errore
 	Could not start the chat	Impossibile avviare la chat
@@ -236,14 +239,16 @@
 	Could not stop	Impossibile fermare
 	Could not answer	Impossibile rispondere
 	Could not change the model	Impossibile cambiare modello
-	Claude is working…	Claude sta lavorando…
+	{name} is working…	{name} sta lavorando…
 	You	Tu
 	running	in corso
 	done	fatto
 	failed	fallito
 	no result	nessun risultato
 	Tool	Strumento
-	Claude asks permission to use	Claude chiede il permesso di usare
+	{name} asks permission to use	{name} chiede il permesso di usare
+	Provider	Fornitore
+	Could not list the models	Impossibile elencare i modelli
 	Allow	Consenti
 	Deny	Nega
 	Allowed	Consentito

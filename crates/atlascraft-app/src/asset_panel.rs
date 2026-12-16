@@ -4,8 +4,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use atlascraft_cli::files::Files;
+use atlascraft_cli::session::import_asset;
 use atlascraft_core::asset::Category;
 use atlascraft_core::{Asset, Library};
+use craft::dialogs::{Answer, Dialogs, FileDialog, Wake};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
 use craft::ui::display::Text;
@@ -13,6 +16,7 @@ use craft::ui::text::TextField;
 use eframe::egui::{self, Pos2, Rect, Sense, Ui, Vec2};
 
 use crate::i18n::Translator;
+use crate::session::Session;
 use crate::thumbnail;
 
 /// The categories in the order they are listed, with their names.
@@ -33,6 +37,10 @@ pub struct AssetPanel {
     search: String,
     /// One picture per asset, with the version of the asset it shows.
     pictures: BTreeMap<String, (Arc<Asset>, egui::TextureHandle)>,
+    /// The folder dialog of the Import button, made when the panel is first drawn.
+    dialogs: Option<Dialogs<()>>,
+    /// What the last import did, or why it was refused.
+    message: Option<String>,
 }
 
 /// The name of an asset in the interface language, else in English.
@@ -51,12 +59,41 @@ fn matches(asset: &Asset, language: &str, search: &str) -> bool {
         .any(|text| text.to_lowercase().contains(&search))
 }
 
+/// Imports the folder the dialog gave, through the same function as the `asset_import` tool.
+/// Returns the text to show, or nothing when the dialog was cancelled.
+fn answered(
+    answer: Answer,
+    library: &mut Arc<Library>,
+    session: &mut Session,
+    translator: &Translator,
+) -> Option<String> {
+    let folder = match answer {
+        Answer::Paths(paths) => paths.into_iter().next()?,
+        Answer::Unavailable(why) => {
+            return Some(format!("{}: {why}", translator.t("No file dialog")));
+        }
+        Answer::Cancelled | Answer::Saved { .. } | Answer::Message(_) => return None,
+    };
+    match import_asset(session.document(), library, &Files::unconfined(), &folder) {
+        Ok(report) => {
+            session.use_library(library);
+            let id = report["id"].as_str().unwrap_or_default();
+            Some(format!("{}: {id}", translator.t("Imported asset")))
+        }
+        Err(error) => Some(format!(
+            "{}: {error}",
+            translator.t("Could not import the asset")
+        )),
+    }
+}
+
 impl AssetPanel {
     /// Draws the tab. Returns the id of an asset the user started to drag.
     pub fn show(
         &mut self,
         ui: &mut Ui,
-        library: &Library,
+        library: &mut Arc<Library>,
+        session: &mut Session,
         translator: &Translator,
     ) -> Option<String> {
         let search = translator.t("Search assets").to_owned();
@@ -111,10 +148,42 @@ impl AssetPanel {
             let refused = translator.t("Assets that could not be loaded");
             Text::new(format!("{refused}: {}", library.problems().len())).show(ui);
         }
-        Button::new(translator.t("Import asset").to_owned())
-            .enabled(false)
-            .show(ui);
+        self.import_control(ui, library, session, translator);
         dragged
+    }
+
+    /// The Import button, the folder dialog it opens, and what the last import did.
+    fn import_control(
+        &mut self,
+        ui: &mut Ui,
+        library: &mut Arc<Library>,
+        session: &mut Session,
+        translator: &Translator,
+    ) {
+        let context = ui.ctx().clone();
+        let dialogs = self
+            .dialogs
+            .get_or_insert_with(|| Dialogs::new(Wake::new(move || context.request_repaint())));
+        let busy = dialogs.is_open() || dialogs.queued() > 0;
+        let answers = dialogs.take_answers();
+        dialogs.show_pending(None::<&eframe::Frame>);
+        for ((), answer) in answers {
+            if let Some(message) = answered(answer, library, session, translator) {
+                self.message = Some(message);
+            }
+        }
+        if Button::new(translator.t("Import asset").to_owned())
+            .enabled(!busy)
+            .show(ui)
+            .clicked()
+            && let Some(dialogs) = self.dialogs.as_mut()
+        {
+            let title = translator.t("Choose the asset folder").to_owned();
+            dialogs.ask(FileDialog::folder().title(title), ());
+        }
+        if let Some(message) = &self.message {
+            Text::new(message.clone()).show(ui);
+        }
     }
 
     /// One asset. Returns true when the user starts to drag it.
@@ -167,5 +236,56 @@ impl AssetPanel {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
         response.drag_started_by(egui::PointerButton::Primary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use atlascraft_core::Document;
+
+    use super::*;
+
+    #[test]
+    fn import_adds_a_folder_and_refuses_one_with_the_wrong_name() {
+        let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/library/bench");
+        let root = std::env::temp_dir().join(format!("atlascraft-import-{}", std::process::id()));
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(bench.join("asset.json")).unwrap()).unwrap();
+        let mut renamed = json;
+        renamed["id"] = serde_json::json!("bench_copy");
+        let good = root.join("bench_copy");
+        let misnamed = root.join("other");
+        for folder in [&good, &misnamed] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("asset.json"), renamed.to_string()).unwrap();
+            fs::copy(bench.join("model.glb"), folder.join("model.glb")).unwrap();
+        }
+        let translator = Translator::new(Some("it")).unwrap();
+        let mut library = Arc::new(Library::builtin(None));
+        let mut session = Session::new(Document::default());
+
+        let imported = answered(
+            Answer::Paths(vec![good]),
+            &mut library,
+            &mut session,
+            &translator,
+        );
+        assert!(library.get("bench_copy").is_some());
+        assert!(imported.is_some_and(|text| text.starts_with(translator.t("Imported asset"))));
+
+        let refused = answered(
+            Answer::Paths(vec![misnamed]),
+            &mut library,
+            &mut session,
+            &translator,
+        );
+        assert!(
+            refused
+                .is_some_and(|text| text.starts_with(translator.t("Could not import the asset")))
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }

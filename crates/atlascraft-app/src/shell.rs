@@ -992,10 +992,10 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
             }
         }
         SideTab::Assets => {
-            let Some(library) = &agents.library else {
+            let Some(library) = &mut agents.library else {
                 return;
             };
-            if let Some(asset) = assets.show(ui, library, translator) {
+            if let Some(asset) = assets.show(ui, library, session, translator) {
                 view.start_add(ui.ctx(), asset);
             }
         }
