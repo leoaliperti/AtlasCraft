@@ -1,0 +1,90 @@
+//! Translations of the application strings: the English text is the key.
+
+use std::sync::Arc;
+
+use craft::i18n::{Embedded, I18n, Lang};
+
+static CATALOGS: &Embedded = &[("it", "", include_str!("../i18n/it.tsv"))];
+
+/// The catalogs and the language in use.
+pub struct Translator {
+    catalogs: Arc<I18n>,
+    lang: Lang,
+}
+
+impl Translator {
+    /// Loads the catalogs. `code` picks the language; without it the system language is used.
+    pub fn new(code: Option<&str>) -> Result<Self, String> {
+        let (catalogs, problems) = I18n::new(CATALOGS, &["it"]);
+        for problem in problems {
+            log::warn!("translation catalog: {problem}");
+        }
+        let lang = match code {
+            Some(code) => catalogs
+                .from_code(code)
+                .ok_or_else(|| format!("unsupported language: {code}"))?,
+            None => catalogs.system_lang(),
+        };
+        Ok(Self {
+            catalogs: Arc::new(catalogs),
+            lang,
+        })
+    }
+
+    /// `source` in the current language, or `source` itself when there is no translation.
+    pub fn t<'a>(&'a self, source: &'a str) -> &'a str {
+        self.catalogs.t(self.lang, source)
+    }
+
+    pub fn catalogs(&self) -> &Arc<I18n> {
+        &self.catalogs
+    }
+
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    pub fn set_lang(&mut self, lang: Lang) {
+        self.lang = lang;
+    }
+
+    /// The offered languages with their own names.
+    pub fn languages(&self) -> Vec<(Lang, String)> {
+        self.catalogs
+            .languages()
+            .into_iter()
+            .map(|lang| (lang, self.catalogs.name(lang).to_owned()))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every literal passed to `t("…")` in the interface code.
+    fn literals(source: &str) -> impl Iterator<Item = &str> {
+        source
+            .split(".t(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"').map(|(key, _)| key))
+    }
+
+    #[test]
+    fn italian_covers_every_interface_string() {
+        let italian = Translator::new(Some("it")).unwrap();
+        assert_eq!(italian.catalogs().check_all(), Vec::<String>::new());
+        let used = [include_str!("shell.rs"), include_str!("view.rs")]
+            .into_iter()
+            .flat_map(literals);
+        let listed = crate::shell::TOOLS
+            .iter()
+            .map(|tool| tool.name)
+            .chain(crate::shell::BRUSH_OPTIONS);
+        let missing: Vec<&str> = used
+            .chain(listed)
+            .filter(|key| italian.catalogs().get(italian.lang(), "", key).is_none())
+            .collect();
+        assert_eq!(missing, Vec::<&str>::new());
+    }
+}

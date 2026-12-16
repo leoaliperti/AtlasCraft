@@ -12,7 +12,9 @@ Requires Rust 1.95 or newer.
 cargo run --release -p atlascraft-app
 ```
 
-On Linux you also need the development packages for xkbcommon, Wayland, X11 and GTK 3.
+On Linux the app loads the xkbcommon, Wayland or X11, and Vulkan or OpenGL libraries at run time.
+
+`--lang en|it` picks the interface language and `--screenshot <file.png>` saves a picture of the window and exits.
 
 ## License
 

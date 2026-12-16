@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/atlascraft-core", "crates/atlascraft-render", "crates/atlascraft-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.95"
+
+[workspace.dependencies]
+atlascraft-core = { path = "crates/atlascraft-core" }
+atlascraft-render = { path = "crates/atlascraft-render" }
+bytemuck = { version = "1", features = ["derive"] }
+craft = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862", features = ["ui", "ui-app"] }
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "x11", "wayland", "default_fonts"] }
+egui = { version = "0.37", default-features = false }
+glam = "0.30"
+log = "0.4"
+png = "0.18"
+pollster = "0.4"
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+# The craft libraries need one egui fork and its matching winit and skrifa; Cargo applies
+# patches only from the workspace root, so they are repeated here (craft-libs rev above).
+[patch.crates-io]
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "2bb73d8a200c75634e547460124e6ed1b280547f" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
+skrifa = { git = "https://github.com/storytold/craft-libs", rev = "27d416a82d102b606d95a57773459ca7e2b68862" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

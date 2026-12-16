@@ -1,0 +1,21 @@
+[package]
+name = "atlascraft-app"
+description = "AtlasCraft desktop application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+atlascraft-core.workspace = true
+atlascraft-render.workspace = true
+craft.workspace = true
+eframe.workspace = true
+egui.workspace = true
+glam.workspace = true
+log.workspace = true
+png.workspace = true
+
+
+[lints]
+workspace = true

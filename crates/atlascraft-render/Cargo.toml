@@ -1,0 +1,21 @@
+[package]
+name = "atlascraft-render"
+description = "wgpu 3D viewport of AtlasCraft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+atlascraft-core.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true
+# The example needs real backends; in the app, eframe turns them on.
+wgpu = { workspace = true, features = ["vulkan", "gles", "metal", "dx12"] }
+
+[lints]
+workspace = true

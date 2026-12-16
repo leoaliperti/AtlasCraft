@@ -10,5 +10,5 @@
 - Never present unfinished behaviour as success.
 - Tests check behaviour and relations, not constants. Keep them few and meaningful.
 - Before finishing: `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
-- Dependencies: permissive licences only (MIT, Apache-2.0, BSD, Zlib, ISC, MPL-2.0 unmodified). Never read or copy GPL code.
+- Dependencies and assets: only licences on the Craft allowlist (storytold/craft-contrib, `standards/licences.md`: MIT, Apache-2.0, BSD, Zlib, ISC, BSL-1.0, Unicode, CC0, CC-BY, OFL and similar; MPL-2.0 only unmodified). Never read or copy GPL code.
 - Public repository: no secrets, personal data, e-mail addresses or local absolute paths in any committed file.
