@@ -993,6 +993,9 @@ impl Document {
         }
         let mut regrade: BTreeSet<ChunkKey> = ground.union(&watered).copied().collect();
         regrade.extend(painted.iter().copied());
+        // Embankments near water depend on the shore of the chunks around them too.
+        let cell = self.base.cell_size();
+        regrade.extend(roads::beside(&self.roads, cell, &regrade));
         if rebuild {
             // Edits are checked by building first, and loading builds too.
             let layer = self.prepared.take().unwrap_or_else(|| {

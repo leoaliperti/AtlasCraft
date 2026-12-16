@@ -14,6 +14,15 @@ const BED: f64 = 0.05;
 /// Farthest distance an embankment or cutting reaches.
 pub const MAX_REACH: f64 = 40.0;
 
+/// The nearest water to a sample of dry ground.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Shore {
+    /// Horizontal metres to the water.
+    pub distance: f64,
+    /// Height of the water there.
+    pub level: f64,
+}
+
 /// A flat piece of road the ground must meet.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Footprint {
@@ -106,7 +115,7 @@ impl Earthworks {
             if outside(0, x) || outside(2, z) {
                 continue;
             }
-            sample.add(f, p, self.cut_run, self.fill_run);
+            sample.add(f, p, self.cut_run, self.fill_run, None);
         }
         sample.height(ground)
     }
@@ -132,7 +141,7 @@ impl Default for Sample {
 }
 
 impl Sample {
-    fn add(&mut self, f: &Footprint, p: Point, cut_run: f64, fill_run: f64) {
+    fn add(&mut self, f: &Footprint, p: Point, cut_run: f64, fill_run: f64, shore: Option<Shore>) {
         let (distance, road) = measure(&f.triangle, p);
         let level = road - BED;
         if distance <= SHOULDER {
@@ -150,7 +159,14 @@ impl Sample {
             let steepen = 1.0 / (1.0 - (distance / MAX_REACH).powi(4));
             self.upper = self.upper.min(level + outer / cut_run * steepen);
             if !f.cut_only {
-                self.lower = self.lower.max(level - outer / fill_run * steepen);
+                let mut fill = level - outer / fill_run * steepen;
+                // An embankment that would run into water comes down to its edge instead,
+                // as steeply as it takes, so that no wall is left along the shore.
+                if let Some(water) = shore.filter(|water| water.level < level) {
+                    let part = water.distance / (water.distance + outer);
+                    fill = fill.min(water.level + (level - water.level) * part);
+                }
+                self.lower = self.lower.max(fill);
             }
         }
     }
@@ -187,7 +203,8 @@ pub struct Graded {
 impl Earthworks {
     /// [`Earthworks::apply`] over a whole grid, visiting for each footprint only the samples
     /// it can change. `ground` holds NaN where there is no ground; it stays NaN.
-    pub fn grade(&self, grid: Grid, ground: &[f64]) -> Vec<Graded> {
+    /// `shores` holds the nearest water of each sample, or is empty where there is none.
+    pub fn grade(&self, grid: Grid, ground: &[f64], shores: &[Option<Shore>]) -> Vec<Graded> {
         let (low, high) = ground
             .iter()
             .filter(|h| h.is_finite())
@@ -233,7 +250,8 @@ impl Earthworks {
                     if let Some(sample) = samples.get_mut(index)
                         && ground.get(index).is_some_and(|h| h.is_finite())
                     {
-                        sample.add(f, p, self.cut_run, self.fill_run);
+                        let shore = shores.get(index).copied().flatten();
+                        sample.add(f, p, self.cut_run, self.fill_run, shore);
                     }
                 }
             }

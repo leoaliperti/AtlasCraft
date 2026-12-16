@@ -164,6 +164,35 @@ fn a_road_crosses_a_river_on_a_bridge_that_leaves_the_water_alone() {
 }
 
 #[test]
+fn an_embankment_comes_down_to_the_shore_of_a_lake_instead_of_walling_it() {
+    let mut map = land();
+    // A ridge 10 m over the plateau, with the road along it and a lake dug beside it.
+    let mut ridge = brush(Mode::Flatten, 4.0, &[[-60.0, 0.0], [60.0, 0.0]]);
+    ridge.shape = atlascraft_core::Shape::Square;
+    (ridge.hardness, ridge.strength, ridge.height) = (1.0, 1.0, Some(16.0));
+    paint(&mut map, ridge);
+    run(&mut map, draw(&[[-50.0, 0.0], [50.0, 0.0]]));
+    let bank = height(&map, 0.0, 13.0);
+    level(&mut map, [0.0, 29.0], 15.0, 2.0);
+    run(
+        &mut map,
+        Command::LakeAdd {
+            point: [0.0, 29.0],
+            level: 5.0,
+        },
+    );
+    let water = map.water().height_at(0.0, 29.0).unwrap_or(f32::MIN);
+
+    // Metre by metre from the road to the water the ground only goes down, without a wall.
+    let across: Vec<f32> = (4..=14).map(|z| height(&map, 0.0, z as f32)).collect();
+    assert!(across.windows(2).all(|w| w[1] <= w[0]), "{across:?}");
+    let shore = height(&map, 0.0, 13.0);
+    assert!(shore < water + 3.0 && shore < bank, "{shore} {bank}");
+    // Away from the lake the embankment keeps its own slope.
+    assert!(height(&map, -40.0, 13.0) > shore + 3.0);
+}
+
+#[test]
 fn objects_and_painted_things_make_way_for_roads() {
     let mut map = land();
     let preset = Preset {

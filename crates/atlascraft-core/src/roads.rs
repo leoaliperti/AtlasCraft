@@ -5,14 +5,15 @@
 //! none written into it: painted terrain, river beds, road earthworks, object foundations.
 //!
 //! - Roads follow the ground after the rivers, and cross rivers, lakes and the sea on bridges.
-//!   Their earthworks never raise ground that is under water.
+//!   Their earthworks never raise ground that is under water, and embankments slope down to
+//!   the shore.
 //! - Objects stand on the ground after the roads, and never change the road bed itself.
 //! - Lakes are filled over the ground before the roads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use atlascraft_roads::conform::{Earthworks, Footprint, Grid, MAX_REACH};
+use atlascraft_roads::conform::{Earthworks, Footprint, Grid, MAX_REACH, Shore};
 use atlascraft_roads::graph::{
     CornerStyle, Elevation, Network, NodeId, NodeProperties, Roundabout, SegmentId, SegmentKind,
     Sidewalk, StrokeSpec, TrafficSide,
@@ -589,6 +590,92 @@ pub(crate) fn changed_chunks(old: &Layer, new: &Layer) -> BTreeSet<ChunkKey> {
 /// Which samples of a chunk are road bed.
 pub(crate) type Bed = Arc<Vec<bool>>;
 
+/// Height of the water standing on a sample of ground, the sea included.
+fn standing(ground: f32, water: Option<f32>) -> Option<f32> {
+    water
+        .filter(|w| *w > ground)
+        .or((ground < 0.0).then_some(0.0))
+}
+
+/// The nearest water to each sample of a chunk, as far as an embankment reaches. Empty when
+/// there is no water around.
+fn shores(ground: &Terrain, water: &Terrain, key: ChunkKey) -> Vec<Option<Shore>> {
+    let cell = f64::from(ground.cell_size());
+    let margin = (MAX_REACH / cell).ceil() as i32;
+    let side = CHUNK_SAMPLES + 2 * margin;
+    let first = [key.0, key.1].map(|k| k * CHUNK_SAMPLES - margin);
+    let mut nearest: Vec<Option<Shore>> = vec![None; (side * side) as usize];
+    let mut any = false;
+    for (i, slot) in nearest.iter_mut().enumerate() {
+        let (ix, iz) = (first[0] + i as i32 % side, first[1] + i as i32 / side);
+        let level = ground
+            .sample(ix, iz)
+            .and_then(|h| standing(h, water.sample(ix, iz)));
+        if let Some(level) = level {
+            any = true;
+            *slot = Some(Shore {
+                distance: 0.0,
+                level: f64::from(level),
+            });
+        }
+    }
+    if !any {
+        return Vec::new();
+    }
+    // Two sweeps carry the nearest water over the grid, forwards and then backwards.
+    let earlier: [(i32, i32); 4] = [(-1, 0), (-1, -1), (0, -1), (1, -1)];
+    for turn in [1, -1] {
+        for step in 0..side * side {
+            let i = if turn > 0 {
+                step
+            } else {
+                side * side - 1 - step
+            };
+            let (x, z) = (i % side, i / side);
+            for (dx, dz) in earlier {
+                let (nx, nz) = (x + turn * dx, z + turn * dz);
+                if !(0..side).contains(&nx) || !(0..side).contains(&nz) {
+                    continue;
+                }
+                let Some(mut found) = nearest.get((nz * side + nx) as usize).copied().flatten()
+                else {
+                    continue;
+                };
+                found.distance += cell * f64::from(dx * dx + dz * dz).sqrt();
+                if let Some(slot) = nearest.get_mut(i as usize)
+                    && found.distance <= MAX_REACH
+                    && slot.is_none_or(|old| found.distance < old.distance)
+                {
+                    *slot = Some(found);
+                }
+            }
+        }
+    }
+    (0..CHUNK_LEN as i32)
+        .map(|i| {
+            let (x, z) = (i % CHUNK_SAMPLES + margin, i / CHUNK_SAMPLES + margin);
+            nearest.get((z * side + x) as usize).copied().flatten()
+        })
+        .collect()
+}
+
+/// The chunks whose grading can change with the ground or the water of `changed`: the road
+/// chunks within an embankment's reach of one of them.
+pub(crate) fn beside(layer: &Layer, cell: f32, changed: &BTreeSet<ChunkKey>) -> Vec<ChunkKey> {
+    let span = f64::from(cell) * f64::from(CHUNK_SAMPLES);
+    let reach = (MAX_REACH / span).ceil() as i32;
+    layer
+        .chunks
+        .keys()
+        .filter(|road| {
+            changed
+                .iter()
+                .any(|key| (key.0 - road.0).abs() <= reach && (key.1 - road.1).abs() <= reach)
+        })
+        .copied()
+        .collect()
+}
+
 /// One chunk of `ground` with the road earthworks applied, and the road bed in it. Ground under
 /// water is never raised.
 pub(crate) fn grade(
@@ -618,14 +705,15 @@ pub(crate) fn grade(
         .map(|i| chunk.get(i).map_or(f64::NAN, f64::from))
         .collect();
     let surface = water.chunk(key);
+    let shores = shores(ground, water, key);
     let mut graded: Option<Chunk> = None;
     let mut bed = vec![false; CHUNK_LEN];
-    for (i, sample) in works.grade(grid, &heights).into_iter().enumerate() {
+    for (i, sample) in works.grade(grid, &heights, &shores).into_iter().enumerate() {
         let Some(old) = chunk.get(i) else {
             continue;
         };
         let new = sample.height as f32;
-        let wet = old < 0.0 || surface.and_then(|w| w.get(i)).is_some_and(|w| w > old);
+        let wet = standing(old, surface.and_then(|w| w.get(i))).is_some();
         if wet && new > old {
             continue;
         }
