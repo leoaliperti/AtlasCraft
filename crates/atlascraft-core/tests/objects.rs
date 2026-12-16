@@ -7,6 +7,7 @@ use atlascraft_core::asset::Library;
 use atlascraft_core::{Asset, Command, CommandError, Document, Mode, ProjectError};
 use common::{brush, paint, samples};
 use craft_zip::{Compression, Writer};
+use glam::Vec3;
 
 fn library_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/library")
@@ -86,6 +87,7 @@ fn a_house_shapes_the_ground_only_while_it_stands_there() {
     let changes = map.execute(&Command::ObjectMove {
         id: house,
         position: [52.0, 20.0],
+        yaw: None,
     });
     let changes = changes.unwrap_or_else(|e| unreachable!("{e}"));
     assert!(changes.remesh.contains(&(0, 0)) && changes.objects.contains(&house));
@@ -171,6 +173,28 @@ fn preview_shows_what_placing_does_and_painting_moves_objects() {
     assert!(higher > house.y);
     assert!(map.execute(&Command::Undo).is_ok());
     assert_eq!(map.placed(house.object.id).map(|p| p.y), Some(house.y));
+}
+
+#[test]
+fn a_ray_picks_the_object_it_sees_and_not_one_behind_the_ground() {
+    let mut map = hill();
+    let house = place(&mut map, "house_small", [40.0, 0.0], true);
+    let y = map.placed(house).map_or(0.0, |p| p.y);
+    let down = |x: f32| map.pick_object(Vec3::new(x, y + 100.0, 0.0), Vec3::NEG_Y);
+    assert_eq!(down(40.0), Some(house));
+    assert_eq!(down(60.0), None);
+    // Looking level at the house from the east, until a wall of earth stands in the way.
+    let from = Vec3::new(88.0, y + 20.0, 0.0);
+    let towards = Vec3::new(40.0, y + 1.0, 0.0) - from;
+    assert_eq!(map.pick_object(from, towards), Some(house));
+    let mut wall = brush(Mode::Flatten, 6.0, &[[60.0, -10.0], [60.0, 10.0]]);
+    (wall.strength, wall.hardness, wall.height) = (1.0, 1.0, Some(y + 30.0));
+    paint(&mut map, wall);
+    let above = Vec3::new(88.0, y + 45.0, 0.0);
+    assert_eq!(
+        map.pick_object(above, Vec3::new(40.0, y + 1.0, 0.0) - above),
+        None
+    );
 }
 
 #[test]

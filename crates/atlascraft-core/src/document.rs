@@ -412,10 +412,18 @@ impl Document {
                     adapt_terrain: *adapt_terrain,
                 }
             }
-            Command::ObjectMove { id, position: at } => Object {
-                position: position(*at)?,
-                ..existing(*id)?
-            },
+            Command::ObjectMove {
+                id,
+                position: at,
+                yaw,
+            } => {
+                let mut object = existing(*id)?;
+                object.position = position(*at)?;
+                if let Some(yaw) = yaw {
+                    object.yaw = turn(*yaw)?;
+                }
+                object
+            }
             Command::ObjectRotate { id, yaw } => Object {
                 yaw: turn(*yaw)?,
                 ..existing(*id)?

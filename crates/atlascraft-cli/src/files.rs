@@ -32,6 +32,8 @@ pub enum FileError {
     },
     #[error("{path}: {source}")]
     Project { path: PathBuf, source: ProjectError },
+    #[error("{0} is not empty; choose another folder or allow overwriting")]
+    NotEmpty(PathBuf),
     #[error("no path was given and the map has none yet")]
     NoPath,
 }
@@ -98,6 +100,40 @@ impl Files {
         let path = self.resolve(path, Access::Write)?;
         path.try_exists()
             .map_err(|source| FileError::Io { path, source })
+    }
+
+    /// The real path of a folder an export may be written into. A folder with something in it is
+    /// refused unless `overwrite` is set.
+    pub fn export_folder(&self, path: &Path, overwrite: bool) -> Result<PathBuf, FileError> {
+        let path = self.resolve(path, Access::Write)?;
+        match std::fs::read_dir(&path) {
+            Ok(mut entries) => match !overwrite && entries.next().is_some() {
+                true => Err(FileError::NotEmpty(path)),
+                false => Ok(path),
+            },
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(path),
+            Err(source) => Err(FileError::Io { path, source }),
+        }
+    }
+
+    /// Writes one file of an export, creating its folders. Every path is checked on its own, so a
+    /// link inside the export folder cannot lead outside the roots.
+    pub fn write(&self, path: &Path, bytes: &[u8]) -> Result<(), FileError> {
+        let path = self.resolve(path, Access::Write)?;
+        let io = |source| FileError::Io {
+            path: path.clone(),
+            source,
+        };
+        match std::fs::metadata(&path) {
+            Ok(found) if !found.is_file() => return Err(FileError::NotAFile(path)),
+            Ok(found) => self.refuse_hard_link(&found, &path)?,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => return Err(io(source)),
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+        craft_atomic::atomic_write(&path, bytes).map_err(io)
     }
 
     /// The contents of a file of at most `limit` bytes.

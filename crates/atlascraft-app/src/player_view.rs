@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use atlascraft_core::Terrain;
+use atlascraft_core::{Solid, Terrain};
 use atlascraft_player::{Collider, Input, Mode, Player, Sea};
 use atlascraft_render::Camera;
 use eframe::egui::{self, CursorGrab, CursorIcon, Event, Key, ViewportCommand};
@@ -11,10 +11,14 @@ use glam::Vec3;
 
 /// Radians turned per unit of mouse motion.
 const LOOK_SPEED: f32 = 0.0025;
+/// Objects further than this cannot be reached within one frame.
+const NEARBY: f32 = 30.0;
 
 /// One stay inside the map.
 pub struct Visit {
     player: Player,
+    /// What is solid of the objects on the map.
+    solids: Vec<Solid>,
     /// The camera to put back on leaving.
     pub editor_camera: Camera,
     /// When the previous frame moved the character.
@@ -24,10 +28,13 @@ pub struct Visit {
 
 impl Visit {
     /// Puts a character on the ground at `x, z`, looking the way the editor camera does.
-    pub fn new(terrain: &Terrain, editor_camera: Camera, at: Vec3) -> Self {
-        let world: [&dyn Collider; 2] = [terrain, &Sea];
+    pub fn new(terrain: &Terrain, solids: Vec<Solid>, editor_camera: Camera, at: Vec3) -> Self {
+        let objects = solids.as_slice();
+        let world: [&dyn Collider; 3] = [terrain, &Sea, &objects];
+        let player = Player::spawn(&world, at.x, at.z, editor_camera.yaw());
         Self {
-            player: Player::spawn(&world, at.x, at.z, editor_camera.yaw()),
+            player,
+            solids,
             editor_camera,
             last: None,
             captured: false,
@@ -43,9 +50,15 @@ impl Visit {
         &self.player
     }
 
-    /// Lifts the character if the ground has risen over its feet.
+    pub fn set_solids(&mut self, solids: Vec<Solid>) {
+        self.solids = solids;
+    }
+
+    /// Lifts the character if the ground or an object has come to cover its feet.
     pub fn rest_on(&mut self, terrain: &Terrain) {
-        self.player.rest_on(terrain);
+        let objects = self.solids.as_slice();
+        let world: [&dyn Collider; 2] = [terrain, &objects];
+        self.player.rest_on(&world);
     }
 
     /// The way of moving, as told to agents.
@@ -109,7 +122,15 @@ impl Visit {
         } else {
             Input::default()
         };
-        let world: [&dyn Collider; 2] = [terrain, &Sea];
+        let feet = self.player.feet();
+        let near: Vec<Solid> = self
+            .solids
+            .iter()
+            .filter(|solid| near(solid, feet))
+            .cloned()
+            .collect();
+        let near = near.as_slice();
+        let world: [&dyn Collider; 3] = [terrain, &Sea, &near];
         self.player.update(&world, &input, seconds);
     }
 
@@ -120,6 +141,14 @@ impl Visit {
             Mode::Fly => "Fly",
         }
     }
+}
+
+/// Whether the box around a solid comes within [`NEARBY`] of `at`.
+fn near(solid: &Solid, at: Vec3) -> bool {
+    [(0, at.x), (1, at.z)].into_iter().all(|(axis, value)| {
+        let corners = solid.polygon.iter().filter_map(|p| p.get(axis));
+        corners.clone().any(|c| *c > value - NEARBY) && corners.clone().any(|c| *c < value + NEARBY)
+    })
 }
 
 fn read_keys(context: &egui::Context) -> Input {

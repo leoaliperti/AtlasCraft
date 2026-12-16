@@ -265,4 +265,55 @@ mod tests {
         assert_eq!(run(&in_place, "").0, 0);
         assert_ne!(std::fs::read(&project).unwrap(), saved);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn exports_stay_inside_the_write_root() {
+        let base = folders("export");
+        let outside = base.join("outside");
+        // A folder inside the root whose "models" leads out of it.
+        std::fs::create_dir_all(base.join("write/trap")).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("write/trap/models")).unwrap();
+        let ground = json!({"mode": "flatten", "height": 5, "radius": 20, "points": [[0, 0]]});
+        let export = |path: &str, overwrite: bool| {
+            let arguments = json!({"format": "unity", "path": path, "overwrite": overwrite});
+            ("map_export", arguments)
+        };
+        let results = mcp(
+            &base,
+            &[
+                ("brush_stroke", ground),
+                export("unity", false),
+                export("unity", false),
+                export("unity", true),
+                export(outside.to_str().unwrap(), true),
+                export("../outside", true),
+                export("trap", true),
+                ("map_save", json!({"path": "map.atlas"})),
+            ],
+        );
+        let refused: Vec<bool> = results.iter().map(failed).collect();
+        assert_eq!(
+            refused,
+            [false, false, true, false, true, true, true, false],
+            "{results:?}"
+        );
+        assert!(base.join("write/unity/manifest.json").is_file());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        let project = base.join("write/map.atlas");
+        let output = base.join("write/glb");
+        let args = [
+            "export",
+            "glb",
+            "--project",
+            project.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+        ];
+        let (code, _, err) = run(&args, "");
+        assert_eq!(code, 0, "{err}");
+        assert!(output.join("map.glb").is_file());
+        assert_eq!(run(&args, "").0, 1, "a full folder needs --overwrite");
+    }
 }

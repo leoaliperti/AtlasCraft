@@ -1,4 +1,4 @@
-//! Draws the terrain, the sea, the ground grid and the brush outline into an offscreen texture.
+//! Draws the terrain, the placed objects, the sea, the ground grid and the brush outline into an offscreen texture.
 //! Nothing is drawn until the owner asks for it, so an idle viewport costs no GPU time.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +10,7 @@ use wgpu::util::DeviceExt as _;
 use crate::Camera;
 use crate::camera::may_see;
 use crate::mesh::{Vertex, chunk_mesh};
+use crate::objects::{self, Instance, Objects};
 
 /// Format of the colour texture; the values in it are ready for display.
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -60,6 +61,9 @@ pub struct Viewport {
     terrain_pipeline: wgpu::RenderPipeline,
     sea_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
+    object_pipeline: wgpu::RenderPipeline,
+    ghost_pipeline: wgpu::RenderPipeline,
+    objects: Objects,
     uniform: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     /// One mesh for every chunk that draws a cell.
@@ -176,10 +180,31 @@ impl Viewport {
             false,
         );
 
+        let object_pipeline = pipeline(
+            "objects",
+            "object_vertex",
+            "object_fragment",
+            &objects::layouts(),
+            None,
+            true,
+        );
+        // Writes depth so that only the front of the ghost shows.
+        let ghost_pipeline = pipeline(
+            "ghost",
+            "object_vertex",
+            "ghost_fragment",
+            &objects::layouts(),
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+            true,
+        );
+
         Self {
             terrain_pipeline,
             sea_pipeline,
             grid_pipeline,
+            object_pipeline,
+            ghost_pipeline,
+            objects: Objects::default(),
             uniform,
             bind_group,
             chunks: BTreeMap::new(),
@@ -226,6 +251,17 @@ impl Viewport {
             };
             self.chunks.insert(key, buffers);
         }
+    }
+
+    /// Takes the objects to draw from now on: the ones on the map and the see-through ones of
+    /// a drag.
+    pub fn set_objects(
+        &mut self,
+        device: &wgpu::Device,
+        solid: Vec<Instance>,
+        ghost: Vec<Instance>,
+    ) {
+        self.objects.set(device, solid, ghost);
     }
 
     /// The box around everything drawn of the map, or `None` while it has no cell.
@@ -279,7 +315,7 @@ impl Viewport {
 
     /// Draws the scene as `camera` sees it. Does nothing before the first [`Viewport::resize`].
     pub fn render(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         camera: &Camera,
@@ -291,6 +327,7 @@ impl Viewport {
         let aspect = targets.size[0] as f32 / targets.size[1] as f32;
         let sun = Vec3::new(-0.45, 0.7, 0.35).normalize();
         let view_projection = camera.view_projection(aspect);
+        self.objects.prepare(device, queue, view_projection);
         let sea = !self.chunks.is_empty();
         let outline = brush.unwrap_or(BrushOutline {
             center: [0.0, 0.0],
@@ -355,6 +392,8 @@ impl Viewport {
                 pass.set_index_buffer(chunk.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..chunk.index_count, 0, 0..1);
             }
+            pass.set_pipeline(&self.object_pipeline);
+            self.objects.draw_solid(&mut pass);
             // The sea and the grid are transparent, so they go after everything opaque.
             if sea {
                 pass.set_pipeline(&self.sea_pipeline);
@@ -362,6 +401,10 @@ impl Viewport {
             }
             pass.set_pipeline(&self.grid_pipeline);
             pass.draw(0..6, 0..1);
+            if self.objects.has_ghost() {
+                pass.set_pipeline(&self.ghost_pipeline);
+                self.objects.draw_ghost(&mut pass);
+            }
         }
         queue.submit([encoder.finish()]);
     }

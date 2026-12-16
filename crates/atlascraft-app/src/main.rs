@@ -2,13 +2,16 @@
 
 mod agents;
 mod app;
+mod asset_panel;
 mod brush;
 mod cli;
 mod files;
 mod i18n;
+mod place;
 mod player_view;
 mod session;
 mod shell;
+mod thumbnail;
 mod view;
 
 fn main() -> std::process::ExitCode {

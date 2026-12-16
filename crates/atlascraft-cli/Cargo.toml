@@ -8,7 +8,9 @@ rust-version.workspace = true
 
 [dependencies]
 atlascraft-core.workspace = true
+atlascraft-export.workspace = true
 clap.workspace = true
+craft-atomic.workspace = true
 craft-control.workspace = true
 craft-settings.workspace = true
 craft-mcp.workspace = true

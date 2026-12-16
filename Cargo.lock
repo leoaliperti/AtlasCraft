@@ -393,7 +393,9 @@ name = "atlascraft-cli"
 version = "0.1.0"
 dependencies = [
  "atlascraft-core",
+ "atlascraft-export",
  "clap",
+ "craft-atomic",
  "craft-control",
  "craft-mcp",
  "craft-mcp-server",
@@ -414,6 +416,19 @@ dependencies = [
  "craft-mesh",
  "craft-zip",
  "glam",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "atlascraft-export"
+version = "0.1.0"
+dependencies = [
+ "atlascraft-core",
+ "craft-mesh",
+ "glam",
+ "png 0.18.1",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

@@ -24,7 +24,7 @@ The app starts with an empty map: draw with the left button and it becomes an is
 | Undo, redo | Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y |
 | New, open, save, save as | Ctrl+N, Ctrl+O, Ctrl+S, Ctrl+Shift+S |
 
-Player View puts you on the map, 1.8 m tall. Enter and leave it with Tab or the eye button above the tools; the map cannot be edited while inside.
+Player View puts you on the map, 1.8 m tall, where objects are solid. Enter and leave it with Tab or the eye button above the tools; the map cannot be edited while inside.
 
 | Action in Player View | Input |
 |---|---|
@@ -33,6 +33,16 @@ Player View puts you on the map, 1.8 m tall. Enter and leave it with Tab or the 
 | Jump | Space |
 | Switch between walking and flying | Space twice |
 | Climb, descend while flying | Space, Ctrl |
+
+The **Assets** tab lists the library with a search field. Drag an asset onto the map to place it; with **Adapt terrain** on, the ground shows how it will change while you drag. The select tool picks and moves placed objects.
+
+| Action on objects | Input |
+|---|---|
+| Select tool | `V` |
+| Turn by 90 degrees | `R` |
+| Turn freely | Shift+R, then the wheel (click or Shift+R confirms) |
+| Cancel a drag or a turn, deselect | Esc |
+| Delete | Del |
 
 Unsaved work is copied to a recovery folder every 30 seconds and offered again after a crash. On Linux the file dialogs need a desktop portal or `zenity`.
 
@@ -53,8 +63,13 @@ Without an open window that allows agents, or with `--headless`, the agent works
 ### Objects
 
 Agents place houses, trees, cars and other assets with `asset_list` and `object_place`, `object_move`, `object_rotate`, `object_delete` and `object_list`, alone or inside `batch`. Changes an object makes to the ground are undone when it is moved or deleted. New assets follow [docs/asset-format.md](docs/asset-format.md) (`asset_guide`) and are added with `asset_import`; a project embeds the assets it uses. The built-in library is `assets/library`, found beside the program or above it; `--library <dir>` or `ATLASCRAFT_LIBRARY` override it.
+## Export
 
-The window does not draw objects yet: it shows what they do to the ground, and the agent's pictures show the objects.
+```sh
+atlascraft-cli export unity|unreal|glb --project <map.atlas> --output <folder>
+```
+
+Agents use the `map_export` tool, which writes only inside the write roots. `unity` writes RAW16 terrain tiles, splatmaps, models and a C# editor importer (it needs the glTFast package); `unreal` writes a Landscape heightmap, weightmaps, models and a Python editor script (the Landscape itself is created by hand); `glb` writes the whole map as one file. Each engine export has a `README.txt` with the steps. The importers have not yet been run in either engine.
 
 ## License
 

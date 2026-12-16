@@ -12,6 +12,8 @@ use crate::brush::Brush;
 pub struct Stale {
     /// The map was replaced as a whole.
     pub everything: bool,
+    /// Objects were added, altered, removed or stand at another height.
+    pub objects: bool,
     pub chunks: BTreeSet<ChunkKey>,
 }
 
@@ -54,6 +56,7 @@ impl Session {
             stroke: None,
             stale: Stale {
                 everything: true,
+                objects: true,
                 chunks: BTreeSet::new(),
             },
             agent: false,
@@ -67,7 +70,9 @@ impl Session {
     /// Opens another map in place of this one.
     pub fn replace(&mut self, document: Document, path: Option<PathBuf>) {
         let (id, agent) = (self.id + 1, self.agent);
+        let library = self.document.library().clone();
         *self = Self::new(document);
+        self.document.set_library(library);
         (self.id, self.agent) = (id, agent);
         self.path = path;
     }
@@ -108,11 +113,12 @@ impl Session {
         Ok(())
     }
 
-    /// The map as it is now was written to `path`.
+    /// The assets new objects can be made of.
     pub fn use_library(&mut self, library: &std::sync::Arc<atlascraft_core::Library>) {
         self.document.set_library(library.clone());
     }
 
+    /// The map as it is now was written to `path`.
     pub fn saved(&mut self, path: PathBuf) {
         self.path = Some(path);
         self.saved_revision = self.revision;
@@ -186,7 +192,17 @@ impl Session {
             _ => {}
         }
         self.stale.chunks.extend(changes.remesh.iter().copied());
+        self.stale.objects |= !changes.objects.is_empty();
         Ok(changes)
+    }
+
+    /// Runs one command of the user as an undo step of its own.
+    pub fn edit(&mut self, command: &Command) -> Result<(), CommandError> {
+        self.end_stroke();
+        self.execute(&Command::BeginGroup)?;
+        let result = self.execute(command).map(drop);
+        self.execute(&Command::EndGroup)?;
+        result
     }
 
     pub fn is_painting(&self) -> bool {

@@ -11,11 +11,13 @@ use atlascraft_core::{
     Asset, AssetError, CellSize, Changes, Command, CommandError, Document, Library, Mode, Placed,
     Settings, query,
 };
+use atlascraft_export::{ExportError, Format};
 use craft_mcp_server::{image_result, text_result};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use crate::export;
 use crate::files::{FileError, Files};
 use crate::tools::{self, Backend, MAX_BATCH, MAX_GRID, MAX_REPEAT};
 use crate::view::{self, ViewError};
@@ -47,6 +49,8 @@ enum ToolError {
     Exists(PathBuf),
     #[error(transparent)]
     View(#[from] ViewError),
+    #[error(transparent)]
+    Export(#[from] ExportError<FileError>),
     #[error("the asset was refused: {0}")]
     Asset(#[from] AssetError),
     #[error("cannot encode the picture: {0}")]
@@ -222,6 +226,14 @@ struct SaveArgs {
 }
 
 #[derive(Deserialize)]
+struct ExportArgs {
+    format: Format,
+    path: PathBuf,
+    overwrite: Option<bool>,
+    tile_size: Option<u32>,
+}
+
+#[derive(Deserialize)]
 struct HeightsArgs {
     min_x: f64,
     min_z: f64,
@@ -355,6 +367,7 @@ impl Call<'_> {
                 Ok(Reply::Data(self.summary()))
             }
             "map_save" => self.save(parse(args)?),
+            "map_export" => self.export(&parse(args)?),
             "map_summary" => Ok(Reply::Data(self.summary())),
             "map_heights" => self.heights(&parse(args)?),
             "brush_stroke" => self.brush(args),
@@ -425,6 +438,23 @@ impl Call<'_> {
         let saved = written.display().to_string();
         self.map.saved(written);
         Ok(Reply::Data(json!({"saved": saved})))
+    }
+
+    fn export(&self, args: &ExportArgs) -> Result<Reply, ToolError> {
+        let (folder, report) = export::to_folder(
+            self.files,
+            self.map.document(),
+            args.format,
+            &args.path,
+            args.tile_size,
+            args.overwrite == Some(true),
+        )?;
+        Ok(Reply::Data(json!({
+            "folder": folder.display().to_string(),
+            "file_count": report.files.len(),
+            "objects": report.objects,
+            "notes": report.notes,
+        })))
     }
 
     fn summary(&self) -> Value {

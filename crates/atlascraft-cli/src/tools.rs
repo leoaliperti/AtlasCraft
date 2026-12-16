@@ -120,7 +120,7 @@ fn batch_schema() -> Value {
     }
     properties["type"] = json!({"type": "string",
         "enum": ["stroke", "object_place", "object_move", "object_rotate", "object_delete"],
-        "description": "stroke needs mode, points, radius, hardness, shape, strength. object_place needs asset and position (yaw, adapt_terrain optional). object_move needs id and position, object_rotate id and yaw, object_delete id."});
+        "description": "stroke needs mode, points, radius, hardness, shape, strength. object_place needs asset and position (yaw, adapt_terrain optional). object_move needs id and position (yaw optional), object_rotate id and yaw, object_delete id."});
     properties["continues"] = json!({"type": "boolean", "description": "Stroke only: goes on from the previous command, a stroke with the same brush. Default false."});
     let items = object(properties, &["type"]);
     object(
@@ -186,6 +186,21 @@ pub fn definitions() -> Vec<Value> {
                     "overwrite": {"type": "boolean", "description": "Allow replacing an existing file other than the map's own. Default false."},
                 }),
                 &[],
+            ),
+            Effect::Files,
+        ),
+        tool(
+            "map_export",
+            "Export map",
+            "Export the map for a game engine into a folder inside a write root. unity: RAW16 terrain tiles, splatmaps, GLB models, manifest.json and a C# editor importer (needs the glTFast package). unreal: Landscape heightmap and weightmaps, GLB models, manifest.json and a Python editor script (the Landscape itself is imported by hand, see README.txt). glb: the whole map as one map.glb.",
+            object(
+                json!({
+                    "format": {"type": "string", "enum": ["unity", "unreal", "glb"], "description": "What to export for."},
+                    "path": path("The folder to write into, created if needed; relative paths start at the first write root."),
+                    "overwrite": {"type": "boolean", "description": "Allow writing into a folder that is not empty, replacing files of the same name. Default false."},
+                    "tile_size": {"type": "integer", "description": "unity only: largest number of samples along one side of a terrain tile, 2^n + 1 from 33 to 4097. Default 513."},
+                }),
+                &["format", "path"],
             ),
             Effect::Files,
         ),
@@ -269,8 +284,8 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "object_move",
             "Move object",
-            "Move an object; the ground it had changed is restored.",
-            object(only(&["id", "position"]), &["id", "position"]),
+            "Move an object, optionally turning it to a yaw; the ground it had changed is restored.",
+            object(only(&["id", "position", "yaw"]), &["id", "position"]),
             Effect::Edits,
         ),
         tool(

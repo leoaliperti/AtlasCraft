@@ -40,9 +40,7 @@ fn terrain_fragment(in: Terrain) -> @location(0) vec4<f32> {
     var albedo = mix(sand, grass, smoothstep(0.7, 2.0, height));
     let steep = smoothstep(0.18, 0.35, 1.0 - normal.y) * smoothstep(-0.5, 1.5, height);
     albedo = mix(albedo, rock, max(smoothstep(14.0, 22.0, height), steep));
-    let diffuse = max(dot(normal, frame.sun.xyz), 0.0);
-    let sky = 0.5 + 0.5 * normal.y;
-    let light = vec3<f32>(1.05, 1.0, 0.9) * diffuse + vec3<f32>(0.22, 0.27, 0.36) * sky;
+    let light = daylight(normal);
     // The sea bed darkens with depth until it looks like open water.
     // The very rim of painted land, barely above zero, is hidden too: it ends in square cells.
     let rim = smoothstep(-0.3, 0.0, height) * (1.0 - smoothstep(0.02, SEA_HEIGHT, height));
@@ -129,6 +127,64 @@ fn grid_fragment(in: Ground) -> @location(0) vec4<f32> {
     let outline = brush_line(in.world.xz) * (1.0 - frame.flags.w);
     let color = mix(vec3<f32>(0.75, 0.85, 1.0), BRUSH_COLOR, outline);
     return vec4<f32>(color, max(grid, outline));
+}
+
+struct Model {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) normal: vec3<f32>,
+    @location(1) world: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    @location(3) tint: vec4<f32>,
+}
+
+@vertex
+fn object_vertex(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    // xyz: position. w: sine of the yaw.
+    @location(3) place: vec4<f32>,
+    // xyz: scale. w: cosine of the yaw.
+    @location(4) scale: vec4<f32>,
+    @location(5) tint: vec4<f32>,
+) -> Model {
+    let world = turn(position * scale.xyz, place.w, scale.w) + place.xyz;
+    // A stretched surface keeps its normal at right angles by dividing by the stretch.
+    let facing = turn(normal / scale.xyz, place.w, scale.w);
+    return Model(frame.view_projection * vec4<f32>(world, 1.0), facing, world, color, tint);
+}
+
+fn turn(v: vec3<f32>, sine: f32, cosine: f32) -> vec3<f32> {
+    return vec3<f32>(v.x * cosine + v.z * sine, v.y, v.z * cosine - v.x * sine);
+}
+
+// The colour of a surface of a model, lit like the ground.
+fn model_color(in: Model) -> vec3<f32> {
+    var normal = normalize(in.normal);
+    // Single faces, such as leaves, are lit on the side that is seen.
+    if dot(normal, frame.eye.xyz - in.world) < 0.0 {
+        normal = -normal;
+    }
+    let albedo = pow(in.color, vec3<f32>(2.2));
+    let color = to_display(albedo * daylight(normal));
+    return mix(color, in.tint.rgb, in.tint.a);
+}
+
+@fragment
+fn object_fragment(in: Model) -> @location(0) vec4<f32> {
+    return vec4<f32>(model_color(in), 1.0);
+}
+
+@fragment
+fn ghost_fragment(in: Model) -> @location(0) vec4<f32> {
+    return vec4<f32>(model_color(in), 0.6);
+}
+
+// Light of the sun and the sky on a surface.
+fn daylight(normal: vec3<f32>) -> vec3<f32> {
+    let diffuse = max(dot(normal, frame.sun.xyz), 0.0);
+    let sky = 0.5 + 0.5 * normal.y;
+    return vec3<f32>(1.05, 1.0, 0.9) * diffuse + vec3<f32>(0.22, 0.27, 0.36) * sky;
 }
 
 // The target is not sRGB: egui samples it as display values.

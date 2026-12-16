@@ -2,9 +2,10 @@
 //! keyboard shortcuts.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-use atlascraft_core::{Document, Mode, Shape, demo};
+use atlascraft_core::{CommandError, Document, Library, Mode, Shape, demo};
 use craft::behavior::IconId;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
@@ -20,43 +21,57 @@ use eframe::egui::{self, Key, Modifiers, Ui};
 use eframe::egui_wgpu::RenderState;
 
 use crate::agents::{self, Agents};
+use crate::asset_panel::AssetPanel;
 use crate::brush::{Brush, SIZE_RANGE};
 use crate::files::{Files, Next};
 use crate::i18n::Translator;
 use crate::session::Session;
-use crate::view::MapView;
+use crate::view::{self, MapView, OBJECT_REFUSED};
 
 /// Cells along a side of the demonstration terrain.
 const DEMO_CELLS: i32 = 128;
+
+/// What a tool of the left rail does.
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    /// Selects and moves objects.
+    Select,
+    Paint(Mode),
+}
 
 /// A tool of the left rail.
 pub struct Tool {
     pub name: &'static str,
     icon: &'static str,
-    /// What the tool paints with and its keyboard shortcut; `None` while it does not work.
-    brush: Option<(Mode, Key)>,
+    /// What the tool does and its keyboard shortcut; `None` while it does not work.
+    works: Option<(Use, Key)>,
 }
 
-const fn tool(name: &'static str, icon: &'static str, brush: Option<(Mode, Key)>) -> Tool {
-    Tool { name, icon, brush }
+const fn tool(name: &'static str, icon: &'static str, works: Option<(Use, Key)>) -> Tool {
+    Tool { name, icon, works }
 }
 
-/// The tools of the plan.
-pub const TOOLS: [Tool; 11] = [
-    tool("Raise", "arrow_up", Some((Mode::Raise, Key::Num1))),
-    tool("Lower", "arrow_down", Some((Mode::Lower, Key::Num2))),
-    tool("Smooth", "curve_smooth", Some((Mode::Smooth, Key::Num3))),
+const fn paint(mode: Mode, key: Key) -> Option<(Use, Key)> {
+    Some((Use::Paint(mode), key))
+}
+
+/// The tools of the plan, and the one that selects.
+pub const TOOLS: [Tool; 12] = [
+    tool("Select", "selection_arrow", Some((Use::Select, Key::V))),
+    tool("Raise", "arrow_up", paint(Mode::Raise, Key::Num1)),
+    tool("Lower", "arrow_down", paint(Mode::Lower, Key::Num2)),
+    tool("Smooth", "curve_smooth", paint(Mode::Smooth, Key::Num3)),
     tool(
         "Flatten",
         "align_edge_bottom",
-        Some((Mode::Flatten, Key::Num4)),
+        paint(Mode::Flatten, Key::Num4),
     ),
     tool("River", "spline", None),
     tool("Lake", "droplet", None),
     tool("Forest", "sparkles", None),
     tool("Road", "route_straight", None),
     tool("Path", "route_curved", None),
-    tool("Eraser", "eraser", Some((Mode::Erase, Key::Num5))),
+    tool("Eraser", "eraser", paint(Mode::Erase, Key::Num5)),
     tool("Programmable brush", "brush", None),
 ];
 
@@ -89,6 +104,11 @@ pub struct Shell {
     session: Session,
     files: Files,
     brush: Brush,
+    /// The select tool is in use instead of the brush.
+    selecting: bool,
+    /// The options bar's flag: new objects may change the ground.
+    adapt_terrain: bool,
+    assets: AssetPanel,
     agents: Agents,
     title: String,
     /// Player View was asked for with Tab.
@@ -110,14 +130,26 @@ impl Shell {
             Document::default()
         };
         let files = Files::new(context, recovery_dir, &translator);
+        let library = Arc::new(Library::builtin(None));
+        for problem in library.problems() {
+            log::warn!("asset {}: {}", problem.folder, problem.message);
+        }
+        let mut session = Session::new(document);
+        session.use_library(&library);
+        let mut agents = Agents::new(context, agents_dir);
+        // Agents add to the same library that the user sees.
+        agents.library = Some(library);
         Self {
             translator,
             side_tab: SideTab::Chat,
             view: MapView::new(render_state),
-            session: Session::new(document),
+            session,
             files,
             brush: Brush::default(),
-            agents: Agents::new(context, agents_dir),
+            selecting: false,
+            adapt_terrain: true,
+            assets: AssetPanel::default(),
+            agents,
             title: String::new(),
             toggle_view: false,
         }
@@ -147,18 +179,18 @@ impl Shell {
                 _ => true,
             });
         }
+        // Esc is taken before the interface sees it, so that it only lets go of the object.
+        if !self.files.busy() && self.view.has_object() && !context.text_edit_focused() {
+            let before = input.events.len();
+            input.events.retain(|event| !is_escape(event));
+            if input.events.len() != before {
+                self.view.escape();
+                context.request_repaint();
+            }
+        }
         if self.view.holds_cursor() {
             let before = input.events.len();
-            input.events.retain(|event| {
-                !matches!(
-                    event,
-                    egui::Event::Key {
-                        key: Key::Escape,
-                        pressed: true,
-                        ..
-                    }
-                )
-            });
+            input.events.retain(|event| !is_escape(event));
             if input.events.len() != before {
                 self.view.release_cursor(context);
             }
@@ -237,18 +269,21 @@ impl Shell {
             )
             .body(|ui, _, shell: &mut Shell| {
                 agent_bar(ui, shell);
-                let blocked = shell.files.busy();
+                let options = view::Options {
+                    translator: &shell.translator,
+                    brush: shell.brush,
+                    selecting: shell.selecting,
+                    adapt_terrain: shell.adapt_terrain,
+                    blocked: shell.files.busy(),
+                };
                 let before = shell.session.revision();
-                let painted = shell
-                    .view
-                    .show(ui, &mut shell.session, shell.brush, blocked);
+                let edited = shell.view.show(ui, &mut shell.session, options);
                 // The message was about the map as it was.
                 if shell.session.revision() != before {
                     shell.files.message = None;
                 }
-                if let Err(error) = painted {
-                    let refused = shell.translator.t("Could not paint");
-                    shell.files.message = Some(format!("{refused}: {error}"));
+                if let Err((what, error)) = edited {
+                    shell.refused(what, &error);
                 }
             })
             .show(ui, self);
@@ -258,16 +293,27 @@ impl Shell {
         before != self.translator.lang()
     }
 
+    fn refused(&mut self, what: &'static str, error: &CommandError) {
+        let what = self.translator.t(what);
+        self.files.message = Some(format!("{what}: {error}"));
+    }
+
     fn run(&mut self, action: Action, context: &egui::Context) {
+        if self.files.busy() {
+            return;
+        }
+        // A rotation that waits is part of the map that is saved, but not of what is undone.
+        if matches!(action, Action::Undo | Action::Redo) {
+            self.view.cancel_gesture();
+        } else if let Err(error) = self.view.confirm_turn(&mut self.session) {
+            self.refused(OBJECT_REFUSED, &error);
+        }
         let Self {
             files,
             session,
             translator,
             ..
         } = self;
-        if files.busy() {
-            return;
-        }
         match action {
             Action::File(next) => files.request(next, session, context, translator),
             Action::Save => files.save(session, None, context, translator),
@@ -316,9 +362,9 @@ impl Shell {
                     actions.push(action);
                 }
             }
-            for (mode, key) in TOOLS.iter().filter_map(|tool| tool.brush) {
+            for (works, key) in TOOLS.iter().filter_map(|tool| tool.works) {
                 if pressed(Modifiers::NONE, key) {
-                    self.brush.mode = mode;
+                    self.take_up(works);
                 }
             }
             if pressed(Modifiers::NONE, Key::OpenBracket) {
@@ -330,6 +376,13 @@ impl Shell {
         }
         for action in actions {
             self.run(action, context);
+        }
+    }
+
+    fn take_up(&mut self, works: Use) {
+        self.selecting = works == Use::Select;
+        if let Use::Paint(mode) = works {
+            self.brush.mode = mode;
         }
     }
 
@@ -356,6 +409,17 @@ impl Shell {
     }
 }
 
+fn is_escape(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::Key {
+            key: Key::Escape,
+            pressed: true,
+            ..
+        }
+    )
+}
+
 fn unavailable(translator: &Translator, name: &str) -> String {
     format!(
         "{} ({})",
@@ -375,6 +439,7 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
     let label = t.t("Options").to_owned();
     let language = t.t("Language").to_owned();
     let allow = t.t("Allow agents").to_owned();
+    let adapt = t.t("Adapt terrain").to_owned();
     let shapes = [
         Entry::new(Shape::Circle, t.t("Circle").to_owned()),
         Entry::new(Shape::Square, t.t("Square").to_owned()),
@@ -393,7 +458,9 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
     .map(|(icon, name, action)| (icon, name.to_owned(), action));
     let [size, hardness, shape, strength] = BRUSH_OPTIONS.map(|name| t.t(name).to_owned());
     let inside = shell.view.is_inside();
+    let placing = shell.selecting || shell.side_tab == SideTab::Assets;
     let brush = &mut shell.brush;
+    let adapt_terrain = &mut shell.adapt_terrain;
     let agents = &mut shell.agents;
     let mut clicked = None;
     Bar::new(label, BarKind::Options)
@@ -423,6 +490,13 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
                 }
             }
             Divider::vertical().show(ui);
+            // The settings of the brush, or of placing objects, whichever is going on.
+            if placing {
+                Switch::new(Bind::bound(adapt_terrain))
+                    .label(adapt.clone())
+                    .show(ui);
+                return;
+            }
             number(
                 ui,
                 &size,
@@ -479,11 +553,13 @@ fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
     let Shell {
         translator,
         brush,
+        selecting,
         view,
         ..
     } = shell;
     let inside = view.is_inside();
     let mut toggle_view = false;
+    let mut taken = None;
     ui.vertical_centered(|ui| {
         // The button stays usable while everything that edits is not.
         let name = translator.t("Player View");
@@ -505,7 +581,7 @@ fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
         for tool in &TOOLS {
             let name = translator.t(tool.name).to_owned();
             let button = IconButton::new(IconId::new(tool.icon)).label(name.clone());
-            let Some((mode, key)) = tool.brush else {
+            let Some((works, key)) = tool.works else {
                 button
                     .tooltip(unavailable(translator, tool.name))
                     .enabled(false)
@@ -514,13 +590,19 @@ fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
             };
             let response = button
                 .tooltip(format!("{name} ({})", key.name()))
-                .selected(brush.mode == mode)
+                .selected(match works {
+                    Use::Select => *selecting,
+                    Use::Paint(mode) => !*selecting && brush.mode == mode,
+                })
                 .show(ui);
             if response.clicked() {
-                brush.mode = mode;
+                taken = Some(works);
             }
         }
     });
+    if let Some(works) = taken {
+        shell.take_up(works);
+    }
     if toggle_view && !shell.files.busy() {
         shell.view.toggle_player_view(ui.ctx(), &mut shell.session);
     }
@@ -539,6 +621,9 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
     let Shell {
         translator,
         side_tab,
+        assets,
+        agents,
+        view,
         ..
     } = shell;
     let entries = [
@@ -554,7 +639,14 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
     ui.separator();
     match side_tab {
         SideTab::Chat => chat(ui, translator),
-        SideTab::Assets => assets(ui, translator),
+        SideTab::Assets => {
+            let Some(library) = &agents.library else {
+                return;
+            };
+            if let Some(asset) = assets.show(ui, library, translator) {
+                view.start_add(ui.ctx(), asset);
+            }
+        }
     }
 }
 
@@ -575,18 +667,6 @@ fn chat(ui: &mut Ui, translator: &Translator) {
             .enabled(false)
             .show(ui);
     });
-}
-
-fn assets(ui: &mut Ui, translator: &Translator) {
-    Text::new(
-        translator
-            .t("The asset library is not available yet.")
-            .to_owned(),
-    )
-    .show(ui);
-    Button::new(translator.t("Import asset").to_owned())
-        .enabled(false)
-        .show(ui);
 }
 
 /// Lets the user keep or take back what agents changed, in a bar above the map.

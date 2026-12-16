@@ -37,6 +37,9 @@ pub enum Command {
     ObjectMove {
         id: u64,
         position: [f64; 2],
+        /// Turns the object in the same step, as a drag can.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        yaw: Option<f64>,
     },
     ObjectRotate {
         id: u64,

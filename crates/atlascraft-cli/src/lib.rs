@@ -4,6 +4,7 @@
 //! [`session::Session`] does so on its own map without a window, and [`live::Live`] sends the calls
 //! to the running app while it allows agents.
 
+mod export;
 pub mod files;
 pub mod link;
 pub mod live;
@@ -17,7 +18,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use atlascraft_core::{CellSize, Command as MapCommand, CommandError, Document, Library, Settings};
-use clap::{Args, Parser, Subcommand};
+use atlascraft_export::{ExportError, Format};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -52,6 +54,43 @@ enum Action {
     /// object_rotate, object_delete, begin_group, end_group, rollback_group, undo, redo. Nothing
     /// is saved unless every command succeeds.
     Run(RunArgs),
+    /// Export a project for a game engine.
+    ///
+    /// unity writes RAW16 terrain tiles, splatmaps, GLB models and a C# importer; unreal writes a
+    /// Landscape heightmap, weightmaps, GLB models and a Python importer; glb writes the whole map
+    /// as one map.glb.
+    Export(ExportArgs),
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Engine {
+    Unity,
+    Unreal,
+    Glb,
+}
+
+#[derive(Args)]
+struct ExportArgs {
+    /// What to export for.
+    engine: Engine,
+    /// Project to export.
+    #[arg(long, value_name = "FILE")]
+    project: PathBuf,
+    /// Folder to write into; it is created if needed.
+    #[arg(long, value_name = "DIR")]
+    output: PathBuf,
+    /// Allow writing into a folder that is not empty, replacing files of the same name.
+    #[arg(long)]
+    overwrite: bool,
+    /// Unity only: largest number of samples along one side of a terrain tile, 2^n + 1 from 33
+    /// to 4097 [default: 513].
+    #[arg(long, value_name = "SAMPLES")]
+    tile_size: Option<u32>,
+    /// Print the result as JSON.
+    #[arg(long)]
+    json: bool,
+    #[command(flatten)]
+    roots: Roots,
 }
 
 #[derive(Args)]
@@ -126,6 +165,8 @@ enum CliError {
     Exists(PathBuf),
     #[error("cannot talk to the client: {0}")]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Export(#[from] ExportError<FileError>),
 }
 
 #[derive(Deserialize)]
@@ -160,6 +201,7 @@ pub fn run(
     let result = match cli.command {
         Action::Mcp(args) => serve(&args, input, out),
         Action::Run(args) => apply(&args, out),
+        Action::Export(args) => export_project(&args, out),
     };
     match result {
         Ok(()) => 0,
@@ -187,12 +229,50 @@ fn serve(args: &McpArgs, input: impl BufRead, output: impl Write) -> Result<(), 
     Ok(())
 }
 
-fn apply(args: &RunArgs, mut out: impl Write) -> Result<(), CliError> {
-    // Giving either root confines the run.
-    let files = match args.roots.read.is_empty() && args.roots.write.is_empty() {
-        true => Files::unconfined(),
-        false => Files::confined(&args.roots.read, &args.roots.write)?,
+/// Files for a command a person runs: giving either root confines it.
+fn command_files(roots: &Roots) -> Result<Files, FileError> {
+    match roots.read.is_empty() && roots.write.is_empty() {
+        true => Ok(Files::unconfined()),
+        false => Files::confined(&roots.read, &roots.write),
+    }
+}
+
+fn export_project(args: &ExportArgs, mut out: impl Write) -> Result<(), CliError> {
+    let files = command_files(&args.roots)?;
+    let document = files.load(&args.project)?;
+    let format = match args.engine {
+        Engine::Unity => Format::Unity,
+        Engine::Unreal => Format::Unreal,
+        Engine::Glb => Format::Glb,
     };
+    let (folder, report) = export::to_folder(
+        &files,
+        &document,
+        format,
+        &args.output,
+        args.tile_size,
+        args.overwrite,
+    )?;
+    if args.json {
+        let report = json!({"folder": folder.display().to_string(), "report": report});
+        writeln!(out, "{report}")?;
+    } else {
+        writeln!(
+            out,
+            "wrote {} files and {} objects to {}",
+            report.files.len(),
+            report.objects,
+            folder.display()
+        )?;
+        for note in &report.notes {
+            writeln!(out, "note: {note}")?;
+        }
+    }
+    Ok(())
+}
+
+fn apply(args: &RunArgs, mut out: impl Write) -> Result<(), CliError> {
+    let files = command_files(&args.roots)?;
     let script = files.read(&args.script, MAX_SCRIPT_BYTES)?;
     let values = match serde_json::from_slice(&script)? {
         Script::List(commands) | Script::Object { commands } => commands,

@@ -1,8 +1,10 @@
 //! Ray picking on the sparse terrain: walks the cells under the ray and tests their triangles.
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
-use crate::Terrain;
+use crate::asset::Triangle;
+
+use crate::{Document, Placed, Terrain};
 
 /// Rays are not followed further than this.
 const MAX_RANGE: f32 = 20_000.0;
@@ -72,6 +74,59 @@ impl Terrain {
             .filter_map(|triangle| hit_triangle(triangle, origin, direction))
             .reduce(f32::min)
     }
+}
+
+impl Document {
+    /// The id of the object seen first along a ray, unless the ground hides it.
+    pub fn pick_object(&self, origin: Vec3, direction: Vec3) -> Option<u64> {
+        let direction = direction.try_normalize()?;
+        let (distance, id) = self
+            .placements()
+            .filter_map(|placed| Some((hit_object(&placed, origin, direction)?, placed.object.id)))
+            .min_by(|a, b| a.0.total_cmp(&b.0))?;
+        // Parts sunk a little into the ground can still be picked.
+        let hidden = self
+            .terrain()
+            .raycast(origin, direction, distance)
+            .is_some_and(|ground| ground.distance(origin) < distance - 0.25);
+        (!hidden).then_some(id)
+    }
+}
+
+/// Distance along the ray to the model of an object or to its foundation.
+fn hit_object(placed: &Placed, origin: Vec3, direction: Vec3) -> Option<f32> {
+    let object = &placed.object;
+    // The ray in the frame of something at `position`, turned by `yaw` and stretched by `scale`.
+    // Distances along it stay those of the world ray.
+    let local = |position: [f64; 2], y: f32, yaw: f64, scale: Vec3| {
+        let back = Quat::from_rotation_y((-yaw).to_radians() as f32);
+        let at = Vec3::new(position[0] as f32, y, position[1] as f32);
+        ((back * (origin - at)) / scale, (back * direction) / scale)
+    };
+    let nearest = |triangles: &[Triangle], (from, along): (Vec3, Vec3)| {
+        triangles
+            .iter()
+            .filter_map(|triangle| {
+                let [a, b, c] = triangle.corners.map(Vec3::from);
+                // Both sides: a model may have single faces, such as leaves.
+                hit_triangle([a, b, c], from, along)
+                    .or_else(|| hit_triangle([a, c, b], from, along))
+            })
+            .reduce(f32::min)
+    };
+    let model = nearest(
+        object.asset.triangles(),
+        local(object.position, placed.y, object.yaw, Vec3::ONE),
+    );
+    let foundation = placed
+        .foundation
+        .as_ref()
+        .filter(|f| f.depth > 0.0 && f.size.iter().all(|s| *s > 0.0))
+        .and_then(|f| {
+            let scale = Vec3::new(f.size[0], f.depth, f.size[1]);
+            nearest(f.asset.triangles(), local(f.centre, f.top, f.yaw, scale))
+        });
+    [model, foundation].into_iter().flatten().reduce(f32::min)
 }
 
 /// Möller-Trumbore, front side only. The margin closes the seams between triangles.

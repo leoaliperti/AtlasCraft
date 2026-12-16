@@ -10,7 +10,6 @@
 	Connect	Collega
 	Send	Invia
 	Message	Messaggio
-	The asset library is not available yet.	La libreria di asset non è ancora disponibile.
 	Import asset	Importa asset
 	Status	Stato
 	Height	Quota
@@ -50,7 +49,6 @@
 	Undo (Ctrl+Z)	Annulla (Ctrl+Z)
 	Redo (Ctrl+Y)	Ripeti (Ctrl+Y)
 	Untitled map	Mappa senza nome
-	Could not paint	Impossibile dipingere
 	Open map	Apri mappa
 	AtlasCraft project	Progetto AtlasCraft
 	Save map as	Salva mappa con nome
@@ -76,3 +74,22 @@
 	Fly	Vola
 	Press Esc to release the mouse, Tab to leave Player View	Premi Esc per liberare il mouse, Tab per uscire dalla Vista giocatore
 	Click the view to look around, press Tab to leave Player View	Fai clic sulla vista per guardarti intorno, premi Tab per uscire dalla Vista giocatore
+	Select	Seleziona
+	Adapt terrain	Adatta terreno
+	Search assets	Cerca asset
+	Drag an asset onto the map.	Trascina un asset sulla mappa.
+	No assets found.	Nessun asset trovato.
+	Added under buildings	Si aggiungono sotto gli edifici
+	Assets that could not be loaded	Asset non caricati
+	Buildings	Edifici
+	Vegetation	Vegetazione
+	Street furniture	Arredo urbano
+	Vehicles	Veicoli
+	Nature	Natura
+	Foundations	Fondazioni
+	Could not paint	Impossibile dipingere
+	Could not change the object	Impossibile modificare l’oggetto
+	Turn with the wheel; click or Shift+R to confirm, Esc to cancel	Ruota con la rotella; clic o Shift+R per confermare, Esc per annullare
+	Turn with the wheel; release to place, Esc to cancel	Ruota con la rotella; rilascia per posare, Esc per annullare
+	Release to place, R or Shift+R to turn, Esc to cancel	Rilascia per posare, R o Shift+R per ruotare, Esc per annullare
+	Drag to move, R or Shift+R to turn, Del to delete	Trascina per spostare, R o Shift+R per ruotare, Canc per eliminare

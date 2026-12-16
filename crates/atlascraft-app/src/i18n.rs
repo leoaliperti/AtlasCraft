@@ -79,6 +79,7 @@ mod tests {
             include_str!("shell.rs"),
             include_str!("view.rs"),
             include_str!("files.rs"),
+            include_str!("asset_panel.rs"),
         ]
         .into_iter()
         .flat_map(literals);
@@ -86,7 +87,15 @@ mod tests {
             .iter()
             .map(|tool| tool.name)
             .chain(crate::shell::BRUSH_OPTIONS)
-            .chain(["Walk", "Fly"]);
+            .chain(["Walk", "Fly"])
+            .chain(crate::asset_panel::CATEGORIES.map(|(_, name)| name))
+            .chain([crate::view::PAINT_REFUSED, crate::view::OBJECT_REFUSED])
+            .chain([
+                "Turn with the wheel; click or Shift+R to confirm, Esc to cancel",
+                "Turn with the wheel; release to place, Esc to cancel",
+                "Release to place, R or Shift+R to turn, Esc to cancel",
+                "Drag to move, R or Shift+R to turn, Del to delete",
+            ]);
         let missing: Vec<&str> = used
             .chain(listed)
             .filter(|key| italian.catalogs().get(italian.lang(), "", key).is_none())

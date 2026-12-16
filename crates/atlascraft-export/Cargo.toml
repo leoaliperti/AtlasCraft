@@ -1,0 +1,19 @@
+[package]
+name = "atlascraft-export"
+description = "Export of AtlasCraft maps to Unity, Unreal Engine and glTF, without UI or GPU code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+atlascraft-core.workspace = true
+craft-mesh.workspace = true
+glam.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
