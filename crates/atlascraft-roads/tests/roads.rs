@@ -544,3 +544,64 @@ fn an_older_file_joining_a_path_to_a_road_loads_with_the_two_apart() -> TestResu
     );
     Ok(())
 }
+
+#[test]
+fn an_end_inside_the_pavement_joins_with_one_junction() -> TestResult {
+    let mut net = Network::default();
+    net.add_stroke(&[pt(-60.0, 0.0), pt(60.0, 0.0)], &road(2, 2))?;
+    // Ends on the wide road's pavement, further from its centre line than the snap distance.
+    net.add_stroke(&[pt(0.0, 50.0), pt(0.0, 6.0)], &road(1, 1))?;
+    let tee = node_near(&net, pt(0.0, 0.0)).ok_or(RoadError::UnknownNode)?;
+    assert_eq!(net.arms(tee).len(), 3);
+    assert_eq!((net.nodes().count(), net.segments().count()), (4, 3));
+    let built = build(
+        &net,
+        &|x, z| Some(0.05 * (x + 2.0 * z)),
+        ProfileOptions::default(),
+    )?;
+    assert_eq!(built.junctions.len(), 1);
+    let height = built.profile.nodes[&tee];
+    for &id in net.arms(tee) {
+        let points = &built.profile.segments[&id];
+        let at_a = net.segment(id)?.a == tee;
+        let end = if at_a { points.first() } else { points.last() };
+        assert_eq!(end.map(|p| p.height), Some(height));
+    }
+
+    // Ends near the junction, one beside the node and one beside the road: both reuse it.
+    net.add_stroke(&[pt(40.0, -50.0), pt(5.0, -5.0)], &road(1, 1))?;
+    net.add_stroke(&[pt(-30.0, -50.0), pt(-5.0, -2.0)], &road(1, 1))?;
+    assert_eq!(net.arms(tee).len(), 5);
+    assert_eq!(
+        net.nodes()
+            .filter(|(id, _)| net.arms(*id).len() > 1)
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_path_over_an_embankment_does_not_dig_it_away() -> TestResult {
+    let mut net = Network::default();
+    net.add_stroke(&[pt(-60.0, 0.0), pt(60.0, 0.0)], &road(1, 1))?;
+    for (id, _) in net.clone().nodes() {
+        let mut p = properties(&net, id)?;
+        p.elevation = Elevation::Fixed(3.0);
+        net.set_node(id, p)?;
+    }
+    let path = StrokeSpec::new(SegmentKind::Path { width: 1.5 });
+    net.add_stroke(&[pt(0.0, 40.0), pt(0.0, 3.0)], &path)?;
+    let built = build(&net, &flat, ProfileOptions::default())?;
+    let surface = built
+        .meshes
+        .0
+        .get(&Material::Footpath)
+        .ok_or(RoadError::Invalid("no path"))?;
+    // Wherever the path is drawn, the ground is right under it.
+    for p in &surface.positions {
+        let ground = built.earthworks.apply(p[0], p[2], 0.0);
+        assert!((p[1] - ground).abs() < 0.2, "{p:?} over ground at {ground}");
+    }
+    Ok(())
+}

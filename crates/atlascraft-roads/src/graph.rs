@@ -49,6 +49,8 @@ pub const MAX_SNAP: f64 = 20.0;
 const CURVE_STEP: f64 = 2.0;
 /// A footpath node this close to a road centre line is attached to that road.
 const ON_LINE: f64 = 0.25;
+/// Room left between two pavements that still counts as touching.
+const JOIN_MARGIN: f64 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeId(pub u32);
@@ -763,6 +765,91 @@ impl Network {
         Ok(())
     }
 
+    /// Half the widest road (or footpath, when `path`) using a node on `level`.
+    fn half_at(&self, node: NodeId, level: i8, path: bool) -> Option<f64> {
+        self.arms(node)
+            .iter()
+            .filter_map(|id| self.segments.get(id))
+            .filter(|s| s.level == level && s.kind.is_path() == path)
+            .map(|s| s.kind.width() * 0.5)
+            .reduce(f64::max)
+    }
+
+    /// Where an end of a stroke at `p` belongs when its pavement would touch what is already
+    /// there, with the distance that counted as touching. Pavements are far wider than the
+    /// snapping distance, and two that overlap without joining get different heights.
+    fn pull(&self, p: Point, spec: &StrokeSpec) -> Result<Option<(Point, f64)>, RoadError> {
+        let path = spec.kind.is_path();
+        let node = self
+            .nodes
+            .iter()
+            .filter_map(|(&id, n)| {
+                let half = self.half_at(id, spec.level, path)?;
+                // Nothing may join a roundabout inside its ring.
+                let ring = n.roundabout.map_or(0.0, |r| r.radius + JOIN_MARGIN);
+                let reach = join_reach(spec.snap, spec.kind, half).max(ring);
+                let gap = dist(n.position, p);
+                (gap <= reach).then_some((gap, n.position, reach))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, position, reach)) = node {
+            return Ok(Some((position, reach)));
+        }
+        let mut best: Option<(f64, Point, f64, Segment)> = None;
+        for (&id, s) in &self.segments {
+            if s.level != spec.level || s.kind.is_path() != path {
+                continue;
+            }
+            let reach = join_reach(spec.snap, spec.kind, s.kind.width() * 0.5);
+            if !bounds_near(&self.curve(id)?, p, p, reach) {
+                continue;
+            }
+            let (gap, _, foot) = geom::project(&self.polyline(id, CURVE_STEP)?, p);
+            if gap <= reach && best.is_none_or(|b| gap < b.0) {
+                best = Some((gap, foot, reach, *s));
+            }
+        }
+        let Some((_, foot, reach, s)) = best else {
+            return Ok(None);
+        };
+        // A junction does not fit right beside a node: use the node.
+        let (a, b) = (self.node(s.a)?.position, self.node(s.b)?.position);
+        let end = if dist(a, foot) <= dist(b, foot) { a } else { b };
+        let target = if dist(end, foot) <= reach { end } else { foot };
+        Ok(Some((target, reach)))
+    }
+
+    /// The points of a stroke with its two ends moved onto what they touch.
+    fn pulled(&self, points: &[Point], spec: &StrokeSpec) -> Result<Vec<Point>, RoadError> {
+        let mut out = points.to_vec();
+        let Some(last) = out.len().checked_sub(1).filter(|&l| l > 0) else {
+            return Ok(out);
+        };
+        let start = self.pull(points[0], spec)?;
+        let end = self.pull(points[last], spec)?;
+        // Points between an end and the place it moved to would double back.
+        let kept = |i: usize, p: Point| {
+            i == 0
+                || i == last
+                || [start, end]
+                    .iter()
+                    .flatten()
+                    .all(|&(to, reach)| dist(to, p) > reach)
+        };
+        if let Some((to, _)) = start {
+            out[0] = to;
+        }
+        if let Some((to, _)) = end {
+            out[last] = to;
+        }
+        Ok(out
+            .into_iter()
+            .enumerate()
+            .filter(|&(i, p)| kept(i, p))
+            .map(|(_, p)| p)
+            .collect())
+    }
+
     /// The point on the centre line of the nearest road whose pavement or sidewalk is within
     /// `snap` of `p`.
     fn road_foot(&self, p: Point, level: i8, snap: f64) -> Result<Option<Point>, RoadError> {
@@ -918,14 +1005,13 @@ impl Network {
             }
             // A curve strays from its chord by less than a third of its length.
             let (a, b) = (self.node(s.a)?.position, self.node(s.b)?.position);
-            let reach = dist(a, b) / 3.0 + spec.snap;
-            if geom::project(&[a, b], p).0 > reach
-                || !bounds_near(&self.curve(id)?, p, p, spec.snap)
-            {
+            let snap = spec.snap.max(1e-6);
+            let reach = dist(a, b) / 3.0 + snap;
+            if geom::project(&[a, b], p).0 > reach || !bounds_near(&self.curve(id)?, p, p, snap) {
                 continue;
             }
             let (gap, _, foot) = geom::project(&self.polyline(id, CURVE_STEP)?, p);
-            if gap <= spec.snap && best.is_none_or(|b| gap < b.0) {
+            if gap <= snap && best.is_none_or(|b| gap < b.0) {
                 best = Some((gap, id, foot));
             }
         }
@@ -965,7 +1051,14 @@ impl Network {
     }
 
     /// Makes junctions wherever the queued segments touch others of their level.
-    fn join_crossings(&mut self, mut queue: Vec<SegmentId>, snap: f64) -> Result<(), RoadError> {
+    /// With `wide`, what a new pavement would touch joins it too, not only what its centre
+    /// line comes within `snap` of.
+    fn join_crossings(
+        &mut self,
+        mut queue: Vec<SegmentId>,
+        snap: f64,
+        wide: bool,
+    ) -> Result<(), RoadError> {
         let snap = snap.max(*SEGMENT_LENGTHS.start());
         let mut budget = 4 * MAX_STROKE_POINTS;
         while let Some(id) = queue.pop() {
@@ -978,11 +1071,26 @@ impl Network {
             let curve = self.curve(id)?;
             let line = self.polyline(id, CURVE_STEP)?;
             let ends = [s.a, s.b];
-            let at_end = |p: Point| {
+            let at_end = |p: Point, reach: f64| {
                 ends.iter().any(|n| {
                     self.nodes
                         .get(n)
-                        .is_some_and(|n| dist(n.position, p) <= snap)
+                        .is_some_and(|n| dist(n.position, p) <= reach)
+                })
+            };
+            let reach_to = |other: SegmentKind| {
+                if wide {
+                    join_reach(snap, s.kind, other.width() * 0.5)
+                } else {
+                    snap
+                }
+            };
+            // Nodes next to the ends are where the road comes from, not ones it runs into.
+            let neighbour = |n: NodeId| {
+                ends.iter().any(|&end| {
+                    self.arms(end)
+                        .iter()
+                        .any(|a| self.segments.get(a).is_some_and(|a| a.other(end) == n))
                 })
             };
 
@@ -995,9 +1103,19 @@ impl Network {
                         && bounds_near(&curve, node.position, node.position, snap)
                         && self.on_level(**n, s.level)
                         && self.takes(**n, s.kind.is_path())
-                        && !at_end(node.position)
                 })
-                .find(|(_, node)| geom::project(&line, node.position).0 <= snap * 0.5)
+                .find(|(n, node)| {
+                    let gap = geom::project(&line, node.position).0;
+                    let touching = wide
+                        && !neighbour(**n)
+                        && self
+                            .half_at(**n, s.level, s.kind.is_path())
+                            .is_some_and(|half| {
+                                let reach = join_reach(snap, s.kind, half);
+                                gap <= reach && !at_end(node.position, reach)
+                            });
+                    touching || (gap <= snap * 0.5 && !at_end(node.position, snap))
+                })
                 .map(|(&n, _)| n);
             if let Some(node) = on_line {
                 queue.extend(self.split_at(id, node)?);
@@ -1028,7 +1146,7 @@ impl Network {
                                     && self
                                         .nodes
                                         .get(n)
-                                        .is_some_and(|n| dist(n.position, p) <= snap)
+                                        .is_some_and(|n| dist(n.position, p) <= reach_to(o.kind))
                             });
                             if !shared {
                                 hit = Some((other, p));
@@ -1040,10 +1158,11 @@ impl Network {
             }
             let Some((other, p)) = hit else { continue };
             let o = *self.segment(other)?;
+            let reach = reach_to(o.kind);
             let near_node = [o.a, o.b, s.a, s.b].into_iter().find(|n| {
                 self.nodes
                     .get(n)
-                    .is_some_and(|n| dist(n.position, p) <= snap)
+                    .is_some_and(|n| dist(n.position, p) <= reach)
             });
             let node = match near_node {
                 Some(n) => n,
@@ -1135,6 +1254,20 @@ impl Network {
         if total > MAX_TOTAL_LENGTH {
             return Err(RoadError::Limit("total road length"));
         }
+        // Joining by pavement width can ask for a shape that is refused; the stroke is
+        // then taken as drawn, joining only within `spec.snap`.
+        let wide = self
+            .pulled(points, spec)
+            .and_then(|points| self.draw(&points, spec, true));
+        wide.or_else(|_| self.draw(points, spec, false))
+    }
+
+    fn draw(
+        &mut self,
+        points: &[Point],
+        spec: &StrokeSpec,
+        wide: bool,
+    ) -> Result<Vec<SegmentId>, RoadError> {
         let first_new = self.next_segment;
         self.transaction(|net| {
             let mut previous: Option<NodeId> = None;
@@ -1157,7 +1290,7 @@ impl Network {
                         level: spec.level,
                     })?
                 {
-                    net.join_crossings(vec![id], spec.snap)?;
+                    net.join_crossings(vec![id], spec.snap, wide)?;
                 }
                 previous = Some(node);
             }
@@ -1206,7 +1339,7 @@ impl Network {
                     net.try_place(id, foot);
                 }
             }
-            net.join_crossings(arms, 0.0)?;
+            net.join_crossings(arms, 0.0, false)?;
             net.settle(&anchors)
         })
     }
@@ -1273,7 +1406,7 @@ impl Network {
                 }
                 net.follow(&anchors)?;
                 net.check_shape()?;
-                net.join_crossings(vec![s, t], 0.0)?;
+                net.join_crossings(vec![s, t], 0.0, false)?;
                 net.settle(&anchors)?;
             }
             Ok(())
@@ -1295,7 +1428,7 @@ impl Network {
                 s.level = level;
             }
             net.separate_paths()?;
-            net.join_crossings(vec![id], 0.0)
+            net.join_crossings(vec![id], 0.0, false)
         })
     }
 
@@ -1319,6 +1452,12 @@ impl Network {
             Ok(())
         })
     }
+}
+
+/// How far apart two centre lines still join: within `snap`, or where the pavements of a
+/// stroke of `kind` and of something `half` wide on each side would touch.
+fn join_reach(snap: f64, kind: SegmentKind, half: f64) -> f64 {
+    snap.max(kind.width() * 0.5 + half + JOIN_MARGIN)
 }
 
 /// Whether the box around a curve, grown by `margin`, meets the box of `p`-`q`.

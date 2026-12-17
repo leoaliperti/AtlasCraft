@@ -127,8 +127,11 @@ impl Earthworks {
 /// What the footprints near one place ask of it.
 #[derive(Debug, Clone, Copy)]
 struct Sample {
-    /// Distance, height and `cut_only` of the road bed here.
-    flat: Option<(f64, f64, bool)>,
+    /// Distance and height of the road bed here.
+    flat: Option<(f64, f64)>,
+    /// Distance and height of a footpath here. It only lowers what the roads make of the
+    /// ground: replacing that would dig their embankments away from under the path.
+    cap: Option<(f64, f64)>,
     lower: f64,
     upper: f64,
 }
@@ -137,6 +140,7 @@ impl Default for Sample {
     fn default() -> Self {
         Self {
             flat: None,
+            cap: None,
             lower: f64::NEG_INFINITY,
             upper: f64::INFINITY,
         }
@@ -157,11 +161,14 @@ impl Sample {
         let level = road - BED;
         if distance <= shoulder {
             // The nearest wins; where roads overlap, the lower one.
-            if self
-                .flat
-                .is_none_or(|(d, h, _)| distance < d - 1e-9 || (distance <= d + 1e-9 && level < h))
+            let best = if f.cut_only {
+                &mut self.cap
+            } else {
+                &mut self.flat
+            };
+            if best.is_none_or(|(d, h)| distance < d - 1e-9 || (distance <= d + 1e-9 && level < h))
             {
-                self.flat = Some((distance, level, f.cut_only));
+                *best = Some((distance, level));
             }
         } else if distance < MAX_REACH {
             let outer = distance - shoulder;
@@ -183,12 +190,20 @@ impl Sample {
     }
 
     fn height(&self, ground: f64) -> f64 {
-        match self.flat {
-            Some((_, level, true)) => ground.min(level),
-            Some((_, level, false)) => level,
+        let roads = match self.flat {
+            Some((_, level)) => level,
             None if self.lower > self.upper => 0.5 * (self.lower + self.upper),
             None => ground.max(self.lower).min(self.upper),
-        }
+        };
+        self.cap.map_or(roads, |(_, level)| roads.min(level))
+    }
+
+    /// Whether the place is on the road bed or a footpath.
+    fn bed(&self) -> bool {
+        [self.flat, self.cap]
+            .iter()
+            .flatten()
+            .any(|&(d, _)| d <= SHOULDER)
     }
 }
 
@@ -277,7 +292,7 @@ impl Earthworks {
                 } else {
                     ground
                 },
-                bed: sample.flat.is_some_and(|(d, ..)| d <= SHOULDER),
+                bed: sample.bed(),
             })
             .collect()
     }

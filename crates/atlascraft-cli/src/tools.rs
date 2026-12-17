@@ -197,7 +197,7 @@ fn road_properties() -> Value {
         "level": {"type": "integer", "minimum": -8, "maximum": 8, "description": "0 lies on the ground; each level is 5.5 m higher (a bridge or overpass, with deck and pillars). Only equal levels make junctions."},
         "smoothing": {"type": "number", "minimum": 0, "maximum": 1, "description": "Treat the points as a shaky hand-drawn line and replace it with straights and wide arcs, more strongly towards 1. Leave out to use the points as they are."},
         "min_radius": {"type": "number", "minimum": 0, "maximum": 1000, "description": "With smoothing: tightest curve in metres. Default 15."},
-        "snap": {"type": "number", "minimum": 0, "maximum": 20, "description": "Metres within which points join existing nodes and roads. Default 4."},
+        "snap": {"type": "number", "minimum": 0, "maximum": 20, "description": "Metres within which points join existing nodes and roads. Default 4. The two ends of a road also join any road their pavement would touch."},
         "sidewalk_left": walk("left"),
         "sidewalk_right": walk("right"),
         "node": {"type": "integer", "minimum": 0, "description": "Node id, from road_list or road_draw."},
