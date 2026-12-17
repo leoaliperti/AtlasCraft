@@ -10,7 +10,7 @@ use craft::behavior::placement::Defaults;
 use craft::host::{AppInfo, Host};
 use craft::ui::InstallSpec;
 use craft::ui::fonts::{I18nScripts, UiFonts};
-use craft::ui::runtime::env::{RootEnv, SystemReader};
+use craft::ui::runtime::env::SystemReader;
 use craft::ui::runtime::frame::FrameInput;
 use craft::ui::shell::app::{AppSpec, native_options};
 use craft::ui::shell::embed::{self, CloseDecision};
@@ -18,7 +18,7 @@ use eframe::egui;
 
 use crate::cli::Options;
 use crate::i18n::Translator;
-use crate::shell::Shell;
+use crate::shell::{Folders, Shell};
 
 const APP_ID: &str = "atlascraft";
 
@@ -102,14 +102,19 @@ pub fn run(options: Options) -> Result<(), String> {
         let chat_dir = craft::settings::paths::data_dir(APP_ID)
             .filter(|_| !wants_screenshot)
             .map(|dir| dir.join("chat"));
+        // Nor must it change how the user's window looks next time.
+        let look_dir = craft::settings::paths::data_dir(APP_ID).filter(|_| !wants_screenshot);
         let shell = Shell::new(
             render_state,
             translator,
             &cc.egui_ctx,
             demo,
-            recovery_dir,
-            agents_dir,
-            chat_dir,
+            Folders {
+                recovery: recovery_dir,
+                agents: agents_dir,
+                chat: chat_dir,
+                look: look_dir,
+            },
         );
         Ok(Box::new(App {
             shell,
@@ -134,7 +139,7 @@ impl eframe::App for App {
             for (request, error) in &output.open_failures {
                 log::warn!("open request {request:?} failed: {error}");
             }
-            FrameInput::new(RootEnv::default()).host(Arc::clone(&self.host))
+            FrameInput::new(self.shell.look.root()).host(Arc::clone(&self.host))
         });
     }
 

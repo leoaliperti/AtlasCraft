@@ -273,11 +273,11 @@ mod tests {
     fn landscapes_hold_the_map_and_have_valid_sizes() {
         for cells in [[1, 1], [64, 900], [4033, 2], [5000, 5000], [20_000, 300]] {
             let found = layout(cells);
-            for axis in 0..2 {
+            for (axis, &cells) in cells.iter().enumerate() {
                 let quads = found.components[axis] * found.sections * found.section_quads;
                 assert_eq!(found.size[axis], quads + 1);
                 assert!(found.components[axis] <= MAX_COMPONENTS);
-                assert!(f64::from(quads) * found.step[axis] >= f64::from(cells[axis]));
+                assert!(f64::from(quads) * found.step[axis] >= f64::from(cells));
             }
         }
         assert_eq!(layout([5000, 5000]).step, [1.0, 1.0]);

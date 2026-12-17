@@ -10,6 +10,12 @@ use atlascraft_core::{
     terrain::CHUNK_SAMPLES,
 };
 use atlascraft_render::{BrushOutline, Camera, Look, Viewport, objects};
+use craft::behavior::IconId;
+use craft::theme::variant::Variant;
+use craft::ui::buttons::Button;
+use craft::ui::choice::Segmented;
+use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
+use craft::ui::display::Divider;
 use eframe::egui::{self, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Ui};
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
@@ -18,6 +24,7 @@ use glam::{Vec2, Vec3};
 use crate::agent_area::Area;
 use crate::brush::Brush;
 use crate::i18n::Translator;
+use crate::kit;
 use crate::nature::{Drawing, Kind, Settings, explain};
 use crate::place::Editing;
 use crate::plan::Plan;
@@ -995,27 +1002,38 @@ impl MapView {
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(rect.center_bottom() - egui::vec2(0.0, 16.0))
             .show(ui.ctx(), |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                kit::floating(ui, |ui| {
                     ui.horizontal(|ui| {
                         if let Some((node, current)) = corner {
-                            for (style, label) in [
+                            let entries = [
                                 (CornerStyle::Smooth, "Smooth curve"),
                                 (CornerStyle::Square, "Sharp corner"),
-                            ] {
-                                if ui
-                                    .selectable_label(current == style, translator.t(label))
-                                    .clicked()
-                                    && current != style
-                                {
-                                    command = Some(set_corner(node, style));
-                                }
+                            ]
+                            .map(|(style, label)| {
+                                Entry::new(style, translator.t(label).to_owned())
+                            });
+                            let mut picked = current;
+                            Segmented::new(
+                                translator.t("Corner").to_owned(),
+                                Bind::bound(&mut picked),
+                                &entries,
+                            )
+                            .show(ui);
+                            if picked != current {
+                                command = Some(set_corner(node, picked));
                             }
+                            Divider::vertical().show(ui);
                         }
                         let label = match selected {
                             Element::Node(_) => "Delete point",
                             Element::Segment(_) => "Delete stretch",
                         };
-                        if ui.button(translator.t(label)).clicked() {
+                        if Button::new(translator.t(label).to_owned())
+                            .icon(IconId::new("trash"))
+                            .variant(Variant::GHOST)
+                            .show(ui)
+                            .clicked()
+                        {
                             command = self.reshape.delete_command();
                         }
                     });
@@ -1780,15 +1798,28 @@ fn snapped(point: [f64; 2]) -> [f64; 2] {
 
 /// Says, on top of the map, what can be done with what is selected or dragged.
 fn show_hint(ui: &Ui, rect: Rect, text: &str) {
-    let visuals = ui.visuals();
+    use craft::theme::ColorToken;
     let font = egui::TextStyle::Body.resolve(ui.style());
-    let color = visuals.text_color();
-    let width = (rect.width() - 40.0).max(100.0);
+    let color = kit::token(ui, ColorToken::TextNormal);
+    // A readable line length, centred over the map.
+    let width = (rect.width() - 80.0).clamp(100.0, 640.0);
     let text = ui.painter().layout(text.to_owned(), font, color, width);
-    let at = Pos2::new(rect.center().x - text.size().x * 0.5, rect.top() + 12.0);
-    let back = Rect::from_min_size(at, text.size()).expand2(egui::vec2(10.0, 6.0));
-    ui.painter().rect_filled(back, 6.0, visuals.panel_fill);
-    ui.painter().galley(at, text, color);
+    let at = Pos2::new(rect.center().x - text.size().x * 0.5, rect.top() + 16.0);
+    let back = Rect::from_min_size(at, text.size()).expand2(egui::vec2(14.0, 9.0));
+    let radius = egui::CornerRadius::same(kit::CARD_RADIUS);
+    let painter = ui.painter();
+    let shadow = egui::Shadow {
+        offset: [0, 4],
+        blur: 16,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(80),
+    };
+    painter.add(shadow.as_shape(back, radius));
+    let fill = kit::token(ui, ColorToken::SurfaceRaised).gamma_multiply(0.94);
+    painter.rect_filled(back, radius, fill);
+    let edge = egui::Stroke::new(1.0, kit::token(ui, ColorToken::LineDivider));
+    painter.rect_stroke(back, radius, edge, egui::StrokeKind::Inside);
+    painter.galley(at, text, color);
 }
 
 fn surrender_focus(context: &egui::Context) {

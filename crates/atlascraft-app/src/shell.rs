@@ -8,15 +8,19 @@ use std::time::Duration;
 use atlascraft_core::road_model::graph::{PATH_WIDTHS, SIDEWALK_WIDTHS};
 use atlascraft_core::{Command, CommandError, Document, Library, Mode, Shape, demo};
 use craft::behavior::IconId;
+use craft::theme::variant::{Emphasis, Tone, Variant};
 use craft::ui::bars::{Bar, BarKind};
-use craft::ui::buttons::{Button, IconButton};
+use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::choice::{Segmented, Switch};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, Sizing};
-use craft::ui::display::{Divider, Elide, Text};
+use craft::ui::display::{Badge, Divider, Elide, Icon, Shade, Text};
 use craft::ui::form::{SliderField, SliderFieldLayout};
+use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
+use craft::ui::popover::Popover;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{AppShell, Slot, SlotSize};
+use craft::ui::style::TypeRole;
 use craft::ui::value_drag::SliderScale;
 use eframe::egui::{self, Key, Modifiers, Ui};
 use eframe::egui_wgpu::RenderState;
@@ -28,6 +32,7 @@ use crate::brush_panel::BrushPanel;
 use crate::chat_panel::{Access, Ask, ChatPanel};
 use crate::files::{Files, Next};
 use crate::i18n::Translator;
+use crate::look::{Appearance, Look};
 use crate::nature::{self, Kind, Settings, preset_label};
 use crate::selection_bar::SelectionBar;
 use crate::session::{Erase, Session};
@@ -53,10 +58,22 @@ pub struct Tool {
     icon: &'static str,
     /// What the tool does and its keyboard shortcut; `None` while it does not work.
     works: Option<(Use, Key)>,
+    /// Tools of one group sit together on the rail, with a rule between groups.
+    group: u8,
 }
 
-const fn tool(name: &'static str, icon: &'static str, works: Option<(Use, Key)>) -> Tool {
-    Tool { name, icon, works }
+const fn tool(
+    name: &'static str,
+    icon: &'static str,
+    group: u8,
+    works: Option<(Use, Key)>,
+) -> Tool {
+    Tool {
+        name,
+        icon,
+        works,
+        group,
+    }
 }
 
 const fn paint(mode: Mode, key: Key) -> Option<(Use, Key)> {
@@ -67,24 +84,26 @@ const fn draws(kind: Kind, key: Key) -> Option<(Use, Key)> {
     Some((Use::Draw(kind), key))
 }
 
-/// The tools of the plan, and the one that selects.
+/// The tools of the plan, and the one that selects, in the order of the rail: selecting, shaping
+/// the ground, water, what grows or is scattered, and the ways.
 pub const TOOLS: [Tool; 12] = [
-    tool("Select", "selection_arrow", Some((Use::Select, Key::V))),
-    tool("Raise", "arrow_up", paint(Mode::Raise, Key::Num1)),
-    tool("Lower", "arrow_down", paint(Mode::Lower, Key::Num2)),
-    tool("Smooth", "curve_smooth", paint(Mode::Smooth, Key::Num3)),
+    tool("Select", "selection_arrow", 0, Some((Use::Select, Key::V))),
+    tool("Raise", "arrow_up", 1, paint(Mode::Raise, Key::Num1)),
+    tool("Lower", "arrow_down", 1, paint(Mode::Lower, Key::Num2)),
+    tool("Smooth", "curve_smooth", 1, paint(Mode::Smooth, Key::Num3)),
     tool(
         "Flatten",
         "align_edge_bottom",
+        1,
         paint(Mode::Flatten, Key::Num4),
     ),
-    tool("River", "spline", draws(Kind::River, Key::Num6)),
-    tool("Lake", "droplet", draws(Kind::Lake, Key::Num7)),
-    tool("Forest", "sparkles", draws(Kind::Forest, Key::Num8)),
-    tool("Road", "route_straight", draws(Kind::Road, Key::Num9)),
-    tool("Path", "route_curved", draws(Kind::Path, Key::Num0)),
-    tool("Eraser", "eraser", paint(Mode::Erase, Key::Num5)),
-    tool("Programmable brush", "brush", draws(Kind::Brush, Key::B)),
+    tool("Eraser", "eraser", 1, paint(Mode::Erase, Key::Num5)),
+    tool("River", "spline", 2, draws(Kind::River, Key::Num6)),
+    tool("Lake", "droplet", 2, draws(Kind::Lake, Key::Num7)),
+    tool("Forest", "sparkles", 3, draws(Kind::Forest, Key::Num8)),
+    tool("Programmable brush", "brush", 3, draws(Kind::Brush, Key::B)),
+    tool("Road", "route_straight", 4, draws(Kind::Road, Key::Num9)),
+    tool("Path", "route_curved", 4, draws(Kind::Path, Key::Num0)),
 ];
 
 /// The brush settings of the options bar.
@@ -111,8 +130,24 @@ enum Action {
     Redo,
 }
 
+/// Where the window keeps what outlives a run; `None` keeps nothing there.
+pub struct Folders {
+    /// Unsaved work.
+    pub recovery: Option<PathBuf>,
+    /// The link agents connect through.
+    pub agents: Option<PathBuf>,
+    /// The chat's working folder.
+    pub chat: Option<PathBuf>,
+    /// The appearance.
+    pub look: Option<PathBuf>,
+}
+
 pub struct Shell {
     pub translator: Translator,
+    /// The theme and the appearance picked for it.
+    pub look: Look,
+    /// The settings popover is open.
+    settings_open: bool,
     side_tab: SideTab,
     view: MapView,
     session: Session,
@@ -142,10 +177,14 @@ impl Shell {
         translator: Translator,
         context: &egui::Context,
         demo: bool,
-        recovery_dir: Option<PathBuf>,
-        agents_dir: Option<PathBuf>,
-        chat_dir: Option<PathBuf>,
+        folders: Folders,
     ) -> Self {
+        let Folders {
+            recovery: recovery_dir,
+            agents: agents_dir,
+            chat: chat_dir,
+            look: look_dir,
+        } = folders;
         let document = if demo {
             demo::document(DEMO_CELLS, 7)
         } else {
@@ -163,6 +202,8 @@ impl Shell {
         agents.library = Some(library);
         Self {
             translator,
+            look: Look::load(look_dir),
+            settings_open: false,
             side_tab: SideTab::Chat,
             view: MapView::new(render_state),
             session,
@@ -464,6 +505,18 @@ impl Shell {
         }
     }
 
+    /// The tool of the rail that is in hand.
+    fn tool_in_hand(&self) -> Option<&'static Tool> {
+        TOOLS.iter().find(|tool| match tool.works {
+            Some((Use::Select, _)) => self.selecting,
+            Some((Use::Paint(mode), _)) => {
+                !self.selecting && self.drawing.is_none() && self.brush.mode == mode
+            }
+            Some((Use::Draw(kind), _)) => !self.selecting && self.drawing == Some(kind),
+            None => false,
+        })
+    }
+
     /// The road tool is in hand and set to place roundabouts.
     fn places_roundabouts(&self) -> bool {
         !self.selecting && self.drawing == Some(Kind::Road) && self.settings.way.roundabout
@@ -531,35 +584,54 @@ fn unavailable(translator: &Translator, name: &str) -> String {
 }
 
 fn options_bar(ui: &mut Ui, shell: &mut Shell) {
-    let languages = shell.translator.languages();
-    let entries: Vec<_> = languages
-        .iter()
-        .map(|(lang, name)| Entry::new(*lang, name.clone()))
-        .collect();
-    let mut lang = shell.translator.lang();
-    let t = &shell.translator;
+    let Shell {
+        translator: t,
+        agents,
+        look,
+        settings_open,
+        view,
+        files,
+        ..
+    } = shell;
     let label = t.t("Options").to_owned();
-    let language = t.t("Language").to_owned();
     let allow = t.t("Allow agents").to_owned();
-    let commands = [
-        ("new_file", t.t("New (Ctrl+N)"), Action::File(Next::New)),
-        (
-            "folder_open",
-            t.t("Open (Ctrl+O)"),
-            Action::File(Next::Open),
-        ),
-        ("save", t.t("Save (Ctrl+S)"), Action::Save),
-        ("export", t.t("Export map"), Action::Export),
-        ("undo", t.t("Undo (Ctrl+Z)"), Action::Undo),
-        ("redo", t.t("Redo (Ctrl+Y)"), Action::Redo),
+    let player = t.t("Player View").to_owned();
+    let inside = view.is_inside();
+    let player_tip = if inside {
+        t.t("Exit Player View")
+    } else {
+        t.t("Walk or fly through the map")
+    };
+    let player_tip = format!("{player_tip} (Tab)");
+    let settings_name = t.t("Settings").to_owned();
+    let groups = [
+        vec![
+            ("new_file", t.t("New (Ctrl+N)"), Action::File(Next::New)),
+            (
+                "folder_open",
+                t.t("Open (Ctrl+O)"),
+                Action::File(Next::Open),
+            ),
+            ("save", t.t("Save (Ctrl+S)"), Action::Save),
+            ("export", t.t("Export map"), Action::Export),
+        ],
+        vec![
+            ("undo", t.t("Undo (Ctrl+Z)"), Action::Undo),
+            ("redo", t.t("Redo (Ctrl+Y)"), Action::Redo),
+        ],
     ]
-    .map(|(icon, name, action)| (icon, name.to_owned(), action));
-    let inside = shell.view.is_inside();
-    let agents = &mut shell.agents;
+    .map(|group| {
+        group
+            .into_iter()
+            .map(|(icon, name, action)| (icon, name.to_owned(), action))
+            .collect::<Vec<_>>()
+    });
+    let busy = files.busy();
+    let mut lang = t.lang();
     let mut clicked = None;
+    let mut player_view = inside;
     Bar::new(label, BarKind::Options)
         .trailing(|ui, _| {
-            Segmented::new(language.clone(), Bind::bound(&mut lang), &entries).show(ui);
             let mut allowed = agents.is_allowed();
             ui.add_enabled_ui(agents.is_available(), |ui| {
                 Switch::new(Bind::bound(&mut allowed))
@@ -569,18 +641,46 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
             if allowed != agents.is_allowed() {
                 agents.set_allowed(allowed);
             }
+            Divider::vertical().show(ui);
+            // The button stays usable while everything that edits is not.
+            ToggleButton::new(player.clone(), Bind::bound(&mut player_view))
+                .icon(IconId::new("eye"))
+                .tooltip(player_tip.clone())
+                .enabled(!busy)
+                .show(ui);
+            let gear = IconButton::new(IconId::new("settings"))
+                .label(settings_name.clone())
+                .tooltip(settings_name.clone())
+                .selected(*settings_open)
+                .show(ui);
+            if gear.clicked() {
+                *settings_open ^= true;
+            }
+            let before = look.appearance;
+            settings_popover(ui, &gear.response, settings_open, look, &mut lang, t);
+            if look.appearance != before {
+                look.save();
+            }
         })
         .show(ui, |ui, _| {
+            Icon::new(IconId::new("compass").into()).show(ui);
+            Text::new("AtlasCraft").role(TypeRole::BodyStrong).show(ui);
+            Divider::vertical().show(ui);
             if inside {
                 ui.disable();
             }
-            for (icon, name, action) in &commands {
-                let button = IconButton::new(IconId::new(icon))
-                    .label(name.clone())
-                    .tooltip(name.clone())
-                    .show(ui);
-                if button.clicked() {
-                    clicked = Some(*action);
+            for (index, group) in groups.iter().enumerate() {
+                if index > 0 {
+                    Divider::vertical().show(ui);
+                }
+                for (icon, name, action) in group {
+                    let button = IconButton::new(IconId::new(icon))
+                        .label(name.clone())
+                        .tooltip(name.clone())
+                        .show(ui);
+                    if button.clicked() {
+                        clicked = Some(*action);
+                    }
                 }
             }
         });
@@ -588,12 +688,69 @@ fn options_bar(ui: &mut Ui, shell: &mut Shell) {
     if let Some(action) = clicked {
         shell.run(action, ui.ctx());
     }
+    if player_view != inside && !shell.files.busy() {
+        shell.view.toggle_player_view(ui.ctx(), &mut shell.session);
+    }
+}
+
+/// The window's settings, in a popover under the gear: how the window looks and its language.
+fn settings_popover(
+    ui: &mut Ui,
+    opener: &egui::Response,
+    open: &mut bool,
+    look: &mut Look,
+    lang: &mut craft::i18n::Lang,
+    t: &Translator,
+) {
+    if !*open {
+        return;
+    }
+    let appearances: Vec<_> = Appearance::ALL
+        .iter()
+        .map(|a| Entry::new(*a, t.t(a.name()).to_owned()))
+        .collect();
+    let languages: Vec<_> = t
+        .languages()
+        .into_iter()
+        .map(|(lang, name)| Entry::new(lang, name))
+        .collect();
+    let title = t.t("Settings").to_owned();
+    let appearance = t.t("Appearance").to_owned();
+    let language = t.t("Language").to_owned();
+    Popover::new(title.clone(), Bind::bound(open))
+        .opened_by(opener)
+        .show(ui, |ui, _| {
+            ui.set_min_width(240.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            Text::new(title.clone()).role(TypeRole::Title).show(ui);
+            Text::new(appearance.clone())
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
+            Segmented::new(
+                appearance.clone(),
+                Bind::bound(&mut look.appearance),
+                &appearances,
+            )
+            .sizing(Sizing::FillWidth)
+            .show(ui);
+            Text::new(language.clone())
+                .role(TypeRole::Caption)
+                .shade(Shade::Muted)
+                .show(ui);
+            Segmented::new(language.clone(), Bind::bound(lang), &languages)
+                .sizing(Sizing::FillWidth)
+                .show(ui);
+        });
 }
 
 /// The settings of the tool in hand, in a bar above the map that goes on to a second line when
 /// it must.
 fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
     let t = &shell.translator;
+    let in_hand = shell
+        .tool_in_hand()
+        .map(|tool| (tool.icon, t.t(tool.name).to_owned()));
     let tool_settings = t.t("Tool settings").to_owned();
     let adapt = t.t("Adapt terrain").to_owned();
     let shapes = [
@@ -668,6 +825,13 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
     let mut changes = Vec::new();
     Bar::new(tool_settings, BarKind::Options)
         .wrap()
+        .leading(|ui, _| {
+            if let Some((icon, name)) = &in_hand {
+                Icon::new(IconId::new(icon).into()).show(ui);
+                Text::new(name.clone()).role(TypeRole::BodyStrong).show(ui);
+                Divider::vertical().show(ui);
+            }
+        })
         .show(ui, |ui, _| {
             if inside {
                 ui.disable();
@@ -890,15 +1054,18 @@ pub(crate) fn number(
     step: f64,
     scale: SliderScale,
 ) {
-    Text::new(name.to_owned()).show(ui);
-    SliderField::new(name.to_owned(), Bind::bound(value), min..=max)
-        .layout(SliderFieldLayout::Inline)
-        .short(true)
-        .field_sizing(Sizing::Content)
-        .scale(scale)
-        .step(step)
-        .unit(unit.to_owned())
-        .show(ui);
+    // The name and its slider wrap to the next line together.
+    Row::new().show(ui, |ui, _| {
+        Text::new(name.to_owned()).shade(Shade::Muted).show(ui);
+        SliderField::new(name.to_owned(), Bind::bound(&mut *value), min..=max)
+            .layout(SliderFieldLayout::Inline)
+            .short(true)
+            .field_sizing(Sizing::Content)
+            .scale(scale)
+            .step(step)
+            .unit(unit.to_owned())
+            .show(ui);
+    });
 }
 
 fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
@@ -910,28 +1077,20 @@ fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
         view,
         ..
     } = shell;
-    let inside = view.is_inside();
-    let mut toggle_view = false;
     let mut taken = None;
     ui.vertical_centered(|ui| {
-        // The button stays usable while everything that edits is not.
-        let name = translator.t("Player View");
-        let tip = if inside {
-            translator.t("Exit Player View")
-        } else {
-            name
-        };
-        let button = IconButton::new(IconId::new("eye"))
-            .label(name.to_owned())
-            .tooltip(format!("{tip} (Tab)"))
-            .selected(inside)
-            .show(ui);
-        toggle_view = button.clicked();
-        ui.separator();
-        if inside {
+        ui.add_space(4.0);
+        if view.is_inside() {
             ui.disable();
         }
+        let mut group = None;
         for tool in &TOOLS {
+            if group.is_some_and(|group| group != tool.group) {
+                ui.add_space(2.0);
+                Divider::horizontal().show(ui);
+                ui.add_space(2.0);
+            }
+            group = Some(tool.group);
             let name = translator.t(tool.name).to_owned();
             let button = IconButton::new(IconId::new(tool.icon)).label(name.clone());
             let Some((works, key)) = tool.works else {
@@ -956,9 +1115,6 @@ fn tool_rail(ui: &mut Ui, shell: &mut Shell) {
     });
     if let Some(works) = taken {
         shell.take_up(works);
-    }
-    if toggle_view && !shell.files.busy() {
-        shell.view.toggle_player_view(ui.ctx(), &mut shell.session);
     }
 }
 
@@ -995,8 +1151,11 @@ fn side_content(ui: &mut Ui, shell: &mut Shell) {
         Bind::bound(side_tab),
         &entries,
     )
+    .sizing(Sizing::FillWidth)
     .show(ui);
+    ui.add_space(4.0);
     ui.separator();
+    ui.add_space(4.0);
     match side_tab {
         SideTab::Chat => {
             let access = map_access(agents);
@@ -1061,23 +1220,40 @@ fn agent_bar(ui: &mut Ui, shell: &mut Shell) {
     let enabled = !shell.files.busy();
     let can_revert = shell.session.can_revert_agent_changes();
     let mut answer = None;
+    let heading = t.t("Agent changes").to_owned();
     Bar::new(title.clone(), BarKind::Options)
         .wrap()
         .show(ui, |ui, _| {
             if !enabled {
                 ui.disable();
             }
-            Text::new(title.clone()).show(ui);
-            if Button::new(accept.clone()).show(ui).clicked() {
+            Icon::new(IconId::new("sparkles").into()).show(ui);
+            Text::new(heading.clone())
+                .role(TypeRole::BodyStrong)
+                .show(ui);
+            Badge::count(u32::try_from(count).unwrap_or(u32::MAX))
+                .variant(Variant::look(Emphasis::Soft, Tone::Warn))
+                .show(ui);
+            Divider::vertical().show(ui);
+            if Button::new(accept.clone())
+                .icon(IconId::new("check"))
+                .variant(Variant::PRIMARY)
+                .show(ui)
+                .clicked()
+            {
                 answer = Some(true);
             }
             ui.add_enabled_ui(can_revert, |ui| {
-                if Button::new(revert.clone()).show(ui).clicked() {
+                if Button::new(revert.clone())
+                    .icon(IconId::new("undo"))
+                    .show(ui)
+                    .clicked()
+                {
                     answer = Some(false);
                 }
             });
             if !can_revert {
-                Text::new(blocked.clone()).show(ui);
+                Text::new(blocked.clone()).shade(Shade::Muted).show(ui);
             }
         });
     match answer {
@@ -1099,39 +1275,51 @@ fn agent_bar(ui: &mut Ui, shell: &mut Shell) {
     ui.ctx().request_repaint();
 }
 
-/// Whether agents can connect, and what they did last.
-fn agent_status(agents: &Agents, t: &Translator) -> String {
-    let state = if !agents.is_allowed() {
-        t.t("off").to_owned()
+/// Whether agents can connect, and what they did last, with the tone of a badge that tells it at
+/// a glance.
+fn agent_status(agents: &Agents, t: &Translator) -> (String, Tone) {
+    let (state, tone) = if !agents.is_allowed() {
+        (t.t("off").to_owned(), Tone::Neutral)
     } else if let Some(error) = &agents.error {
-        format!("{}: {}", t.t("unavailable"), t.t(error))
+        (
+            format!("{}: {}", t.t("unavailable"), t.t(error)),
+            Tone::Warn,
+        )
     } else if let Some(tool) = &agents.last_call {
-        format!("{} {tool}", t.t("last call"))
+        (format!("{} {tool}", t.t("last call")), Tone::Accent)
     } else {
-        t.t("ready").to_owned()
+        (t.t("ready").to_owned(), Tone::Good)
     };
-    format!("{}: {state}", t.t("Agent"))
+    (format!("{}: {state}", t.t("Agent")), tone)
 }
 
 fn status_bar(ui: &mut Ui, shell: &mut Shell) {
     let mut items = shell.view.status(&shell.translator);
-    items.insert(0, agent_status(&shell.agents, &shell.translator));
-    items.insert(0, shell.file_name());
     if let Some(message) = &shell.files.message {
         // A message needs the room of the measurements at the end.
         if !shell.view.is_inside() {
             items.truncate(items.len().saturating_sub(3));
         }
-        items.insert(1, message.clone());
+        items.insert(0, message.clone());
     }
+    let (agent, tone) = agent_status(&shell.agents, &shell.translator);
+    let name = shell.file_name();
     let label = shell.translator.t("Status").to_owned();
     Bar::new(label, BarKind::Status).show(ui, |ui, _| {
-        for (index, item) in items.iter().enumerate() {
-            if index > 0 {
-                Divider::vertical().show(ui);
-            }
+        Text::new(name.clone())
+            .role(TypeRole::BodyStrong)
+            .elide(Elide::End)
+            .show(ui);
+        Badge::new(agent.clone())
+            .variant(Variant::look(Emphasis::Soft, tone))
+            .show(ui);
+        for item in &items {
+            Divider::vertical().show(ui);
             // Cut, not folded, when the window is narrow.
-            Text::new(item.clone()).elide(Elide::End).show(ui);
+            Text::new(item.clone())
+                .shade(Shade::Muted)
+                .elide(Elide::End)
+                .show(ui);
         }
     });
 }

@@ -94,6 +94,8 @@ mod tests {
             .map(|tool| tool.name)
             .chain(crate::shell::BRUSH_OPTIONS)
             .chain(["Walk", "Fly"])
+            .chain(crate::look::Appearance::ALL.map(crate::look::Appearance::name))
+            .chain(["Placement"])
             .chain([
                 "Export map",
                 "Folder",

@@ -8,14 +8,19 @@ use atlascraft_cli::files::Files;
 use atlascraft_cli::session::import_asset;
 use atlascraft_core::asset::Category;
 use atlascraft_core::{Asset, Library};
+use craft::behavior::IconId;
 use craft::dialogs::{Answer, Dialogs, FileDialog, Wake};
+use craft::theme::ColorToken;
+use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
-use craft::ui::display::Text;
+use craft::ui::display::{Badge, Text};
+use craft::ui::style::TypeRole;
 use craft::ui::text::TextField;
 use eframe::egui::{self, Pos2, Rect, Sense, Ui, Vec2};
 
 use crate::i18n::Translator;
+use crate::kit;
 use crate::session::Session;
 use crate::thumbnail;
 
@@ -29,8 +34,10 @@ pub const CATEGORIES: [(Category, &str); 6] = [
     (Category::Foundations, "Foundations"),
 ];
 
-/// Side of a thumbnail on screen, in points.
-const THUMBNAIL: f32 = 40.0;
+/// The narrowest a tile of the grid gets, in points.
+const TILE: f32 = 76.0;
+/// Room between tiles, in points.
+const GAP: f32 = 8.0;
 
 #[derive(Default)]
 pub struct AssetPanel {
@@ -101,8 +108,8 @@ impl AssetPanel {
             .placeholder(search)
             .sizing(Sizing::FillWidth)
             .show(ui);
-        Text::new(translator.t("Drag an asset onto the map.").to_owned()).show(ui);
-        ui.separator();
+        kit::hint(ui, translator.t("Drag an asset onto the map."));
+        ui.add_space(2.0);
         let language = translator.catalogs().code(translator.lang()).to_owned();
         let mut found: Vec<&Arc<Asset>> = library
             .assets()
@@ -120,33 +127,57 @@ impl AssetPanel {
             .max_height((ui.available_height() - 64.0).max(80.0))
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Room for the scroll bar, so that the last column is not under it.
+                ui.set_width(ui.available_width() - 10.0);
                 for (category, title) in CATEGORIES {
-                    let mut group = found.iter().filter(|a| a.info().category == category);
-                    let Some(first) = group.next() else {
+                    let group: Vec<_> = found
+                        .iter()
+                        .filter(|a| a.info().category == category)
+                        .collect();
+                    if group.is_empty() {
                         continue;
-                    };
-                    ui.add_space(6.0);
-                    let heading = egui::RichText::new(translator.t(title))
-                        .strong()
-                        .color(ui.visuals().text_color());
-                    ui.label(heading);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        Text::new(translator.t(title).to_owned())
+                            .role(TypeRole::BodyStrong)
+                            .show(ui);
+                        Badge::count(u32::try_from(group.len()).unwrap_or(u32::MAX)).show(ui);
+                    });
                     let placeable = category != Category::Foundations;
                     if !placeable {
-                        Text::new(translator.t("Added under buildings").to_owned()).show(ui);
+                        kit::hint(ui, translator.t("Added under buildings"));
                     }
-                    for asset in std::iter::once(first).chain(group) {
-                        if self.row(ui, asset, name(asset, &language), placeable) {
-                            dragged = Some(asset.id().to_owned());
-                        }
+                    ui.add_space(2.0);
+                    let width = ui.available_width();
+                    let columns = ((width + GAP) / (TILE + GAP)).floor().max(1.0) as usize;
+                    let side = (width - GAP * (columns as f32 - 1.0)) / columns as f32;
+                    for row in group.chunks(columns) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = GAP;
+                            for asset in row {
+                                if self.tile(ui, asset, name(asset, &language), placeable, side) {
+                                    dragged = Some(asset.id().to_owned());
+                                }
+                            }
+                        });
+                        ui.add_space(GAP - ui.spacing().item_spacing.y);
                     }
                 }
                 if found.is_empty() {
-                    Text::new(translator.t("No assets found.").to_owned()).show(ui);
+                    kit::empty_state(
+                        ui,
+                        "search",
+                        translator.t("No assets found."),
+                        translator.t("Try another word, or import an asset of your own."),
+                        None,
+                    );
                 }
             });
         if !library.problems().is_empty() {
             let refused = translator.t("Assets that could not be loaded");
-            Text::new(format!("{refused}: {}", library.problems().len())).show(ui);
+            let text = format!("{refused}: {}", library.problems().len());
+            kit::notice(ui, Tone::Warn, &text, None);
         }
         self.import_control(ui, library, session, translator);
         dragged
@@ -172,7 +203,10 @@ impl AssetPanel {
                 self.message = Some(message);
             }
         }
+        ui.add_space(4.0);
         if Button::new(translator.t("Import asset").to_owned())
+            .icon(IconId::new("import"))
+            .sizing(Sizing::FillWidth)
             .enabled(!busy)
             .show(ui)
             .clicked()
@@ -182,20 +216,30 @@ impl AssetPanel {
             dialogs.ask(FileDialog::folder().title(title), ());
         }
         if let Some(message) = &self.message {
-            Text::new(message.clone()).show(ui);
+            kit::hint(ui, message);
         }
     }
 
-    /// One asset. Returns true when the user starts to drag it.
-    fn row(&mut self, ui: &mut Ui, asset: &Arc<Asset>, name: &str, draggable: bool) -> bool {
+    /// One asset as a tile: its picture over its name. Returns true when the user starts to drag
+    /// it.
+    fn tile(
+        &mut self,
+        ui: &mut Ui,
+        asset: &Arc<Asset>,
+        name: &str,
+        draggable: bool,
+        side: f32,
+    ) -> bool {
         let sense = if draggable {
             Sense::click_and_drag()
         } else {
             Sense::hover()
         };
-        let size = Vec2::new(ui.available_width(), THUMBNAIL + 4.0);
+        let label_height = 30.0;
+        let size = Vec2::new(side, side + label_height);
         let (rect, response) = ui.allocate_exact_size(size, sense);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, draggable, name));
+        let response = response.on_hover_text(name);
         if !ui.is_rect_visible(rect) {
             return false;
         }
@@ -213,26 +257,48 @@ impl AssetPanel {
             self.pictures
                 .insert(id.to_owned(), (Arc::clone(asset), texture));
         }
-        let visuals = ui.visuals();
-        if draggable && response.hovered() {
-            let outline = visuals.selection.stroke;
-            ui.painter()
-                .rect_stroke(rect, 4.0, outline, egui::StrokeKind::Inside);
-        }
-        let picture = Rect::from_min_size(rect.min + Vec2::splat(2.0), Vec2::splat(THUMBNAIL));
+        let hovered = draggable && response.hovered();
+        let well = Rect::from_min_size(rect.min, Vec2::splat(side));
+        let radius = egui::CornerRadius::same(kit::CARD_RADIUS);
+        let fill = if hovered {
+            ColorToken::StateHover
+        } else {
+            ColorToken::SurfaceRaised
+        };
+        let painter = ui.painter();
+        painter.rect_filled(well, radius, kit::token(ui, fill));
+        let edge = if hovered {
+            egui::Stroke::new(1.5, kit::token(ui, ColorToken::AccentSolid))
+        } else {
+            egui::Stroke::new(1.0, kit::token(ui, ColorToken::LineDivider))
+        };
+        painter.rect_stroke(well, radius, edge, egui::StrokeKind::Inside);
+        let picture = well.shrink(side * 0.12);
         if let Some((_, texture)) = self.pictures.get(id) {
             let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            ui.painter()
-                .image(texture.id(), picture, uv, egui::Color32::WHITE);
+            let tint = if draggable {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_white_alpha(140)
+            };
+            painter.image(texture.id(), picture, uv, tint);
         }
-        ui.painter().text(
-            Pos2::new(picture.right() + 8.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            name,
-            egui::TextStyle::Body.resolve(ui.style()),
-            visuals.text_color(),
-        );
-        if draggable && response.hovered() {
+        let ink = if hovered {
+            ColorToken::TextNormal
+        } else {
+            ColorToken::TextMuted
+        };
+        let font = egui::TextStyle::Small.resolve(ui.style());
+        let galley = ui.fonts_mut(|fonts| {
+            let mut job =
+                egui::text::LayoutJob::simple(name.to_owned(), font, kit::token(ui, ink), side);
+            job.wrap.max_rows = 2;
+            job.halign = egui::Align::Center;
+            fonts.layout_job(job)
+        });
+        let at = Pos2::new(well.center().x, well.bottom() + 4.0);
+        ui.painter().galley(at, galley, kit::token(ui, ink));
+        if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
         response.drag_started_by(egui::PointerButton::Primary)

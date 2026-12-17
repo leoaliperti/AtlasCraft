@@ -11,6 +11,8 @@ mod cli;
 mod export;
 mod files;
 mod i18n;
+mod kit;
+mod look;
 mod nature;
 mod place;
 mod plan;

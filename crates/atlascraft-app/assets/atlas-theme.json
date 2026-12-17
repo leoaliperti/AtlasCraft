@@ -1,0 +1,80 @@
+{
+  "schema": "craft-design-theme",
+  "schema_version": 1,
+  "id": "atlascraft.atlas",
+  "name": "Atlas",
+  "version": 1,
+  "variants": "both",
+  "contrast_intent": "standard",
+  "icon_pack": "craft.lucide",
+  "seeds": {
+    "neutral": "#161b22",
+    "accent": "#8b7dff",
+    "status": {
+      "good": "#4cc38a",
+      "warn": "#f2b84b",
+      "bad": "#f2645a",
+      "info": "#6aa6ff"
+    }
+  },
+  "shape": {
+    "button_radius": 7,
+    "radius_offset": {
+      "control": 2,
+      "surface": 3,
+      "window": 3
+    }
+  },
+  "light": {
+    "seeds": {
+      "accent": "#6553f0",
+      "neutral": "#f4f5f8"
+    },
+    "accent.solid": "#6553f0",
+    "accent.soft": "#6553f01f",
+    "accent.border": "#6553f070",
+    "accent.text": "#4f3dd6",
+    "line.border": "#dfe2e8",
+    "line.control_edge": "#d3d7df",
+    "line.divider": "#e4e7ec",
+    "state.hover": "#eceef3",
+    "state.pressed": "#e1e4eb",
+    "state.selected": "{accent.soft}",
+    "state.selected_hover": "{accent.soft}",
+    "surface.background": "#eef0f4",
+    "surface.canvas": "#e4e7ec",
+    "surface.chrome": "#f8f9fb",
+    "surface.panel": "#ffffff",
+    "surface.raised": "#ffffff",
+    "surface.sunken": "#f3f4f7",
+    "surface.control": "#eef0f4",
+    "text.normal": "#171a21",
+    "text.muted": "#4d5563",
+    "text.faint": "#5d6574",
+    "text.disabled": "#a3a9b5"
+  },
+  "dark": {
+    "accent.solid": "#8b7dff",
+    "accent.soft": "#8b7dff2b",
+    "accent.border": "#8b7dff80",
+    "accent.text": "#bdb4ff",
+    "line.border": "#0a0d12",
+    "line.control_edge": "#2d3440",
+    "line.divider": "#232933",
+    "state.hover": "#232a35",
+    "state.pressed": "#2c3442",
+    "state.selected": "{accent.soft}",
+    "state.selected_hover": "{accent.soft}",
+    "surface.background": "#0d1015",
+    "surface.canvas": "#0d1015",
+    "surface.chrome": "#13171e",
+    "surface.panel": "#161b22",
+    "surface.raised": "#1d232c",
+    "surface.sunken": "#0f1318",
+    "surface.control": "#212833",
+    "text.normal": "#e6e9ef",
+    "text.muted": "#aeb6c3",
+    "text.faint": "#939cab",
+    "text.disabled": "#5a6372"
+  }
+}

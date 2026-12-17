@@ -14,14 +14,19 @@ use std::time::Duration;
 use atlascraft_chat::{
     ChatSession, Decision, Event, McpServer, ModelChoice, Options, Provider, TurnOutcome, Waker,
 };
-use craft::ui::buttons::Button;
+use craft::behavior::IconId;
+use craft::theme::ColorToken;
+use craft::theme::variant::{Emphasis, Tone, Variant};
+use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
+use craft::ui::display::{Badge, Elide, Icon, Spinner, Text};
 use craft::ui::pickers::Select;
-use craft::ui::text::TextField;
-use eframe::egui::{self, Align, Layout, RichText, Ui};
+use craft::ui::style::TypeRole;
+use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText, Ui};
 use serde_json::Value;
 
 use crate::i18n::Translator;
+use crate::kit::{self, Glyph};
 use crate::terminal::{self, Failure};
 
 /// How the map tools are named by the CLI.
@@ -531,46 +536,54 @@ impl ChatPanel {
     fn show_cli(&mut self, ui: &mut Ui, translator: &Translator) {
         let mut connect = None;
         let mut check = false;
-        match &self.cli {
-            Cli::Checking => {
-                ui.label(self.named(translator.t("Checking {name}…")));
-            }
+        let (state, tone) = match &self.cli {
+            Cli::Checking => (self.named(translator.t("Checking {name}…")), Tone::Neutral),
             Cli::Missing => {
-                ui.label(self.named(translator.t("{name} is not installed.")));
                 check = true;
+                (
+                    self.named(translator.t("{name} is not installed.")),
+                    Tone::Warn,
+                )
             }
             Cli::Found {
                 program, signed_in, ..
             } => match signed_in {
-                Ok(true) => {
-                    ui.label(self.named(translator.t("{name}: signed in")));
-                }
+                Ok(true) => (self.named(translator.t("{name}: signed in")), Tone::Good),
                 Ok(false) => {
-                    ui.label(self.named(translator.t("{name}: not signed in")));
                     connect = Some(program.clone());
                     check = true;
+                    (
+                        self.named(translator.t("{name}: not signed in")),
+                        Tone::Warn,
+                    )
                 }
                 Err(error) => {
-                    let what = translator.t("Could not check the sign-in");
-                    error_label(ui, &format!("{what}: {error}"));
                     connect = Some(program.clone());
                     check = true;
+                    let what = translator.t("Could not check the sign-in");
+                    (format!("{what}: {error}"), Tone::Bad)
                 }
             },
-        }
+        };
+        Badge::new(state)
+            .variant(Variant::look(Emphasis::Soft, tone))
+            .show(ui);
         let (mut connected, mut checked) = (false, false);
-        ui.horizontal(|ui| {
-            if connect.is_some() {
-                connected = Button::new(translator.t("Connect").to_owned())
-                    .show(ui)
-                    .clicked();
-            }
-            if check {
-                checked = Button::new(translator.t("Check again").to_owned())
-                    .show(ui)
-                    .clicked();
-            }
-        });
+        if connect.is_some() || check {
+            ui.horizontal_wrapped(|ui| {
+                if connect.is_some() {
+                    connected = Button::new(translator.t("Connect").to_owned())
+                        .variant(Variant::PRIMARY)
+                        .show(ui)
+                        .clicked();
+                }
+                if check {
+                    checked = Button::new(translator.t("Check again").to_owned())
+                        .show(ui)
+                        .clicked();
+                }
+            });
+        }
         if let Some(program) = connect {
             let command = self.provider.login_command(&program);
             let line = std::iter::once(command.program.as_os_str())
@@ -578,8 +591,10 @@ impl ChatPanel {
                 .map(|part| part.to_string_lossy())
                 .collect::<Vec<_>>()
                 .join(" ");
-            ui.label(translator.t("Or run this command in a terminal:"));
-            ui.add(egui::Label::new(RichText::new(line).monospace()).wrap());
+            kit::hint(ui, translator.t("Or run this command in a terminal:"));
+            kit::tinted_card(ui, ColorToken::SurfaceSunken, |ui| {
+                ui.add(egui::Label::new(RichText::new(line).monospace()).wrap());
+            });
             if connected {
                 self.connect(&program, translator);
             }
@@ -603,7 +618,7 @@ impl ChatPanel {
                 models: Err(error), ..
             } => {
                 let what = translator.t("Could not list the models");
-                error_label(ui, &format!("{what}: {error}"));
+                kit::notice(ui, Tone::Bad, &format!("{what}: {error}"), None);
             }
             _ => {}
         }
@@ -613,6 +628,7 @@ impl ChatPanel {
             Bind::bound(&mut self.model),
             &entries,
         )
+        .sizing(Sizing::FillWidth)
         .show(ui);
         if self.model != before {
             self.change_model(translator);
@@ -627,31 +643,48 @@ impl ChatPanel {
             return None;
         }
         if self.folder.is_none() {
-            ui.label(translator.t("The chat is turned off in this run."));
+            kit::empty_state(
+                ui,
+                "chat",
+                translator.t("Chat with an agent"),
+                translator.t("The chat is turned off in this run."),
+                None,
+            );
             return None;
         }
+        ui.spacing_mut().item_spacing.y = 6.0;
         let mut provider = self.provider;
         let entries = Provider::ALL.map(|each| Entry::new(each, each.name().to_owned()));
-        Select::new(
-            translator.t("Provider").to_owned(),
-            Bind::bound(&mut provider),
-            &entries,
-        )
-        .show(ui);
-        if provider != self.provider {
-            self.choose(provider);
-        }
-        self.show_cli(ui, translator);
-        self.show_models(ui, translator);
-        if let Some(model) = &self.model_in_use {
-            let what = translator.t("Model in use");
-            ui.label(RichText::new(format!("{what}: {model}")).weak());
-        }
-        if Button::new(translator.t("New chat").to_owned())
-            .enabled(!self.items.is_empty() || self.session.is_some())
-            .show(ui)
-            .clicked()
-        {
+        let mut new_chat = false;
+        kit::card(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                Select::new(
+                    translator.t("Provider").to_owned(),
+                    Bind::bound(&mut provider),
+                    &entries,
+                )
+                .sizing(Sizing::FillWidth)
+                .show(ui);
+                let name = translator.t("New chat").to_owned();
+                new_chat = IconButton::new(IconId::new("plus"))
+                    .label(name.clone())
+                    .tooltip(name)
+                    .enabled(!self.items.is_empty() || self.session.is_some())
+                    .show(ui)
+                    .clicked();
+            });
+            if provider != self.provider {
+                self.choose(provider);
+            }
+            self.show_cli(ui, translator);
+            self.show_models(ui, translator);
+            if let Some(model) = &self.model_in_use {
+                let what = translator.t("Model in use");
+                kit::hint(ui, &format!("{what}: {model}"));
+            }
+        });
+        if new_chat {
             self.end();
             self.items.clear();
         }
@@ -660,45 +693,23 @@ impl ChatPanel {
         match access {
             Access::Ready => {}
             Access::Off => {
-                ui.separator();
-                ui.label(translator.t(
+                let text = translator.t(
                     "The agent edits the open map only while agents are allowed. Allow them to chat.",
-                ));
-                if Button::new(translator.t("Allow agents").to_owned())
-                    .show(ui)
-                    .clicked()
-                {
+                );
+                if kit::notice(ui, Tone::Info, text, Some(translator.t("Allow agents"))) {
                     ask = Some(Ask::AllowAgents);
                 }
             }
             Access::Unavailable(error) => {
-                ui.separator();
                 let what = translator.t("Agents cannot connect to this window");
-                error_label(ui, &format!("{what}: {error}"));
+                kit::notice(ui, Tone::Warn, &format!("{what}: {error}"), None);
             }
         }
-        ui.separator();
 
         let can_send = matches!(access, Access::Ready)
             && matches!(&self.cli, Cli::Found { signed_in, .. } if *signed_in != Ok(false));
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            let (mut send, mut stop) = (false, false);
-            ui.horizontal(|ui| {
-                send = Button::new(translator.t("Send").to_owned())
-                    .enabled(can_send && !self.running && !self.draft.trim().is_empty())
-                    .show(ui)
-                    .clicked();
-                stop = Button::new(translator.t("Stop").to_owned())
-                    .enabled(self.running)
-                    .show(ui)
-                    .clicked();
-            });
-            let message = translator.t("Message").to_owned();
-            TextField::new(message.clone(), Bind::bound(&mut self.draft))
-                .placeholder(message)
-                .lines(3)
-                .sizing(Sizing::FillWidth)
-                .show(ui);
+            let (send, stop) = self.composer(ui, translator, can_send);
             if send {
                 self.send(translator);
                 ui.ctx().request_repaint();
@@ -706,15 +717,87 @@ impl ChatPanel {
             if stop {
                 self.stop(translator);
             }
-            if self.running {
-                let working = self.named(translator.t("{name} is working…"));
-                ui.label(RichText::new(working).weak());
-            }
+            ui.add_space(8.0);
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                self.show_items(ui, translator);
+                if self.items.is_empty() {
+                    kit::empty_state(
+                        ui,
+                        "sparkles",
+                        translator.t("Shape the map together"),
+                        translator.t(
+                            "Describe what you want, such as a hill with a lake or a road to the coast, and the agent builds it with you.",
+                        ),
+                        None,
+                    );
+                } else {
+                    self.show_items(ui, translator);
+                }
             });
         });
         ask
+    }
+
+    /// The box where the message is written, with the button that sends it, or stops the answer,
+    /// inside it. Enter sends and Shift+Enter starts a new line. Returns whether to send and
+    /// whether to stop.
+    fn composer(&mut self, ui: &mut Ui, translator: &Translator, can_send: bool) -> (bool, bool) {
+        let id = egui::Id::unique("chat draft");
+        let focused = ui.memory(|m| m.has_focus(id));
+        let ready = can_send && !self.running && !self.draft.trim().is_empty();
+        let entered =
+            focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let mut send = entered && ready;
+        let mut stop = false;
+        let edge = if focused {
+            ColorToken::AccentSolid
+        } else {
+            ColorToken::LineDivider
+        };
+        let frame = egui::Frame::new()
+            .fill(kit::token(ui, ColorToken::SurfaceRaised))
+            .stroke(egui::Stroke::new(1.0, kit::token(ui, edge)))
+            .corner_radius(CornerRadius::same(16))
+            .inner_margin(Margin {
+                left: 14,
+                right: 8,
+                top: 12,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                // The panel stacks from the bottom up, so the row of buttons comes first.
+                ui.horizontal(|ui| {
+                    if self.running {
+                        Spinner::new().show(ui);
+                        kit::hint(ui, &self.named(translator.t("{name} is working…")));
+                    } else {
+                        kit::hint(
+                            ui,
+                            translator.t("Enter to send, Shift+Enter for a new line"),
+                        );
+                    }
+                    kit::end_row(ui, |ui| {
+                        if self.running {
+                            stop = kit::round_button(ui, Glyph::Stop, true, translator.t("Stop"));
+                        } else {
+                            send |= kit::round_button(ui, Glyph::Send, ready, translator.t("Send"));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::TextEdit::multiline(&mut self.draft)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .hint_text(translator.t("Ask the agent to change the map…"))
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .show(ui);
+            });
+        // A click anywhere in the box writes in it.
+        if frame.response.interact(egui::Sense::click()).clicked() {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        (send, stop)
     }
 
     fn show_items(&mut self, ui: &mut Ui, translator: &Translator) {
@@ -746,9 +829,34 @@ fn wrapped(ui: &mut Ui, text: impl Into<egui::WidgetText>) {
     ui.add(egui::Label::new(text).wrap());
 }
 
-fn error_label(ui: &mut Ui, text: &str) {
-    let color = ui.visuals().error_fg_color;
-    wrapped(ui, RichText::new(text).color(color));
+/// A message in a rounded bubble: the user's on the accent tint at the end, the agent's on the
+/// raised surface at the start, each under the name of who wrote it.
+fn bubble(ui: &mut Ui, who: &str, text: &str, mine: bool) {
+    let layout = if mine {
+        Layout::top_down(Align::Max)
+    } else {
+        Layout::top_down(Align::Min)
+    };
+    ui.with_layout(layout, |ui| {
+        kit::hint(ui, who);
+        let fill = if mine {
+            ColorToken::AccentSoft
+        } else {
+            ColorToken::SurfaceRaised
+        };
+        let width = ui.available_width() * 0.88;
+        egui::Frame::new()
+            .fill(kit::token(ui, fill))
+            .corner_radius(CornerRadius::same(kit::CARD_RADIUS))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_max_width(width);
+                let ink = kit::token(ui, ColorToken::TextNormal);
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    wrapped(ui, RichText::new(text).color(ink));
+                });
+            });
+    });
 }
 
 /// Draws one entry. Returns the user's answer to a permission request.
@@ -765,29 +873,43 @@ fn show_item(
     };
     let mut allowed = None;
     match item {
-        Item::User(text) => {
-            wrapped(ui, RichText::new(translator.t("You")).weak().small());
-            wrapped(ui, text.as_str());
-        }
-        Item::Agent(text) => {
-            wrapped(ui, RichText::new(agent).weak().small());
-            wrapped(ui, text.as_str());
-        }
+        Item::User(text) => bubble(ui, translator.t("You"), text, true),
+        Item::Agent(text) => bubble(ui, agent, text, false),
         Item::Tool {
             name,
             summary,
             state,
             ..
         } => {
-            let state = match state {
-                ToolState::Running => translator.t("running"),
-                ToolState::Done => translator.t("done"),
-                ToolState::Failed => translator.t("failed"),
-                ToolState::Unfinished => translator.t("no result"),
+            let (state, tone) = match state {
+                ToolState::Running => (translator.t("running"), Tone::Info),
+                ToolState::Done => (translator.t("done"), Tone::Good),
+                ToolState::Failed => (translator.t("failed"), Tone::Bad),
+                ToolState::Unfinished => (translator.t("no result"), Tone::Neutral),
             };
-            let tool = translator.t("Tool");
-            wrapped(ui, RichText::new(format!("{tool} {name}: {state}")).weak());
-            wrapped(ui, RichText::new(summary).weak().monospace().small());
+            kit::tinted_card(ui, ColorToken::SurfaceSunken, |ui| {
+                ui.horizontal(|ui| {
+                    Icon::new(IconId::new("wand").into()).show(ui);
+                    Text::new(name.clone())
+                        .role(TypeRole::BodyStrong)
+                        .elide(Elide::End)
+                        .show(ui);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Badge::new(state.to_owned())
+                            .variant(Variant::look(Emphasis::Soft, tone))
+                            .show(ui);
+                    });
+                });
+                if !summary.is_empty() {
+                    wrapped(
+                        ui,
+                        RichText::new(summary)
+                            .monospace()
+                            .small()
+                            .color(kit::token(ui, ColorToken::TextMuted)),
+                    );
+                }
+            });
         }
         Item::Permission {
             tool,
@@ -795,16 +917,24 @@ fn show_item(
             answer,
             ..
         } => {
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            kit::card(ui, |ui| {
                 let asks = translator
                     .t("{name} asks permission to use")
                     .replace("{name}", agent);
-                wrapped(ui, format!("{asks} {tool}"));
-                wrapped(ui, RichText::new(input).monospace().small());
-                let state = match answer {
+                ui.horizontal(|ui| {
+                    Icon::new(IconId::new("info").into()).show(ui);
+                    Text::new(format!("{asks} {tool}"))
+                        .role(TypeRole::BodyStrong)
+                        .show(ui);
+                });
+                kit::tinted_card(ui, ColorToken::SurfaceSunken, |ui| {
+                    wrapped(ui, RichText::new(input).monospace().small());
+                });
+                let (state, tone) = match answer {
                     Answer::Waiting => {
                         ui.horizontal(|ui| {
                             if Button::new(translator.t("Allow").to_owned())
+                                .variant(Variant::PRIMARY)
                                 .show(ui)
                                 .clicked()
                             {
@@ -819,15 +949,21 @@ fn show_item(
                         });
                         return;
                     }
-                    Answer::Allowed => translator.t("Allowed"),
-                    Answer::Denied => translator.t("Denied"),
-                    Answer::Cancelled => translator.t("No longer asked"),
+                    Answer::Allowed => (translator.t("Allowed"), Tone::Good),
+                    Answer::Denied => (translator.t("Denied"), Tone::Bad),
+                    Answer::Cancelled => (translator.t("No longer asked"), Tone::Neutral),
                 };
-                wrapped(ui, RichText::new(state).weak());
+                Badge::new(state.to_owned())
+                    .variant(Variant::look(Emphasis::Soft, tone))
+                    .show(ui);
             });
         }
-        Item::Note(text) => wrapped(ui, RichText::new(text).weak()),
-        Item::Error(text) => error_label(ui, text),
+        Item::Note(text) => {
+            ui.vertical_centered(|ui| kit::hint(ui, text));
+        }
+        Item::Error(text) => {
+            kit::notice(ui, Tone::Bad, text, None);
+        }
     }
     allowed
 }

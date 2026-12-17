@@ -6,8 +6,9 @@ use atlascraft_core::{Command, Document};
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Segmented, Switch};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
-use craft::ui::display::Text;
+use craft::ui::display::{Divider, Text};
 use craft::ui::pickers::Select;
+use craft::ui::style::TypeRole;
 use craft::ui::value_drag::SliderScale;
 use eframe::egui::Ui;
 
@@ -82,7 +83,10 @@ impl SelectionBar {
         };
         let (forward, backward) = match segment.kind {
             SegmentKind::Path { width } => {
-                Text::new(t.t("Selected path").to_owned()).show(ui);
+                Text::new(t.t("Selected path").to_owned())
+                    .role(TypeRole::BodyStrong)
+                    .show(ui);
+                Divider::vertical().show(ui);
                 let mut value = self.path_width.unwrap_or(width);
                 let before = value;
                 let name = t.t("Width").to_owned();
@@ -101,7 +105,10 @@ impl SelectionBar {
             }
             SegmentKind::Road { forward, backward } => (forward, backward),
         };
-        Text::new(t.t("Selected stretch").to_owned()).show(ui);
+        Text::new(t.t("Selected stretch").to_owned())
+            .role(TypeRole::BodyStrong)
+            .show(ui);
+        Divider::vertical().show(ui);
         let mut commands = Vec::new();
 
         let one_way = forward == 0 || backward == 0;
@@ -182,7 +189,10 @@ impl SelectionBar {
         let Some((key, node)) = network.nodes().find(|(n, _)| n.0 == id) else {
             return Vec::new();
         };
-        Text::new(t.t("Selected point").to_owned()).show(ui);
+        Text::new(t.t("Selected point").to_owned())
+            .role(TypeRole::BodyStrong)
+            .show(ui);
+        Divider::vertical().show(ui);
         let mut commands = Vec::new();
         if let Some(roundabout) = node.roundabout {
             let mut value = self.radius.unwrap_or(roundabout.radius);

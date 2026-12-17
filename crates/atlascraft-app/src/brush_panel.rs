@@ -3,18 +3,22 @@
 use atlascraft_core::asset::Category;
 use atlascraft_core::scatter::{Align, Choice, DENSITY_RANGE, SCALE_RANGE, SPACING_RANGE};
 use atlascraft_core::{Command, Document, Library, Preset};
-use craft::ui::buttons::Button;
+use craft::behavior::IconId;
+use craft::theme::variant::Variant;
+use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Segmented, Switch};
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing};
-use craft::ui::display::Text;
+use craft::ui::display::{Elide, Text};
 use craft::ui::form::{SliderField, SliderFieldLayout};
 use craft::ui::pickers::Select;
+use craft::ui::style::TypeRole;
 use craft::ui::text::TextField;
 use craft::ui::value_drag::SliderScale;
 use eframe::egui::{self, Ui};
 
 use crate::asset_panel;
 use crate::i18n::Translator;
+use crate::kit;
 use crate::nature;
 
 /// The value of the picker that stands for "no asset".
@@ -107,10 +111,19 @@ impl BrushPanel {
             .map(|p| Entry::new(p.name.clone(), nature::preset_label(translator, &p.name)))
             .collect();
         let name = translator.t("Saved brushes").to_owned();
-        Text::new(name.clone()).show(ui);
-        Select::new(name, Bind::bound(selected), &entries)
-            .sizing(Sizing::FillWidth)
-            .show(ui);
+        kit::section(ui, &name);
+        let new_brush = translator.t("New brush").to_owned();
+        let mut start_new = false;
+        ui.horizontal(|ui| {
+            Select::new(name, Bind::bound(selected), &entries)
+                .sizing(Sizing::FillWidth)
+                .show(ui);
+            start_new = IconButton::new(IconId::new("plus"))
+                .label(new_brush.clone())
+                .tooltip(new_brush.clone())
+                .show(ui)
+                .clicked();
+        });
         if self.loaded != *selected
             && let Some(preset) = saved.iter().find(|p| p.name == *selected)
         {
@@ -121,10 +134,7 @@ impl BrushPanel {
                 self.draft.name = format!("my_{selected}");
             }
         }
-        if Button::new(translator.t("New brush").to_owned())
-            .show(ui)
-            .clicked()
-        {
+        if start_new {
             self.draft = blank();
             let mut n = 2;
             while document.preset(&self.draft.name).is_some() {
@@ -132,6 +142,7 @@ impl BrushPanel {
                 n += 1;
             }
         }
+        ui.add_space(4.0);
         ui.separator();
         egui::ScrollArea::vertical()
             .id_salt("brush editor")
@@ -155,7 +166,7 @@ impl BrushPanel {
         let t = |key: &'static str| translator.t(key).to_owned();
         let mut command = None;
         let name = translator.t("Name").to_owned();
-        Text::new(name.clone()).show(ui);
+        kit::section(ui, &name);
         TextField::new(name, Bind::bound(&mut self.draft.name))
             .sizing(Sizing::FillWidth)
             .show(ui);
@@ -166,20 +177,32 @@ impl BrushPanel {
                 && !self.draft.name.is_empty()
                 && !is_builtin(&self.draft.name);
             let save = translator.t("Save brush").to_owned();
-            if Button::new(save).enabled(ready).show(ui).clicked() {
+            if Button::new(save)
+                .variant(Variant::PRIMARY)
+                .enabled(ready)
+                .show(ui)
+                .clicked()
+            {
                 command = Some(Command::BrushPresetCreate(self.draft.clone()));
                 selected.clone_from(&self.draft.name);
                 self.loaded.clone_from(&self.draft.name);
             }
             let delete = translator.t("Delete brush").to_owned();
-            if Button::new(delete).enabled(exists).show(ui).clicked() {
+            if Button::new(delete)
+                .icon(IconId::new("trash"))
+                .variant(Variant::GHOST)
+                .enabled(exists)
+                .show(ui)
+                .clicked()
+            {
                 command = Some(Command::BrushPresetDelete {
                     name: self.draft.name.clone(),
                 });
             }
         });
+        kit::section(ui, &t("Assets"));
         if self.draft.assets.is_empty() {
-            Text::new(t("Add at least one asset.")).show(ui);
+            kit::hint(ui, &t("Add at least one asset."));
         }
 
         let language = translator.catalogs().code(translator.lang()).to_owned();
@@ -189,25 +212,39 @@ impl BrushPanel {
                 |asset| asset_panel::name(asset, &language).to_owned(),
             )
         };
-        ui.add_space(6.0);
         let mut removed = None;
         for (index, choice) in self.draft.assets.iter_mut().enumerate() {
             ui.push_id(&choice.asset, |ui| {
-                let asset = label(&choice.asset);
-                let weight = format!("{asset}: {}", translator.t("weight"));
-                slider(
-                    ui,
-                    &weight,
-                    "",
-                    &mut choice.weight,
-                    (0.1, 10.0),
-                    0.1,
-                    SliderScale::Log,
-                );
-                let remove = translator.t("Remove").to_owned();
-                if Button::new(remove).show(ui).clicked() {
-                    removed = Some(index);
-                }
+                kit::card(ui, |ui| {
+                    let asset = label(&choice.asset);
+                    ui.horizontal(|ui| {
+                        Text::new(asset.clone())
+                            .role(TypeRole::BodyStrong)
+                            .elide(Elide::End)
+                            .show(ui);
+                        kit::end_row(ui, |ui| {
+                            let remove = format!("{} {asset}", translator.t("Remove"));
+                            if IconButton::new(IconId::new("close"))
+                                .label(remove.clone())
+                                .tooltip(remove)
+                                .show(ui)
+                                .clicked()
+                            {
+                                removed = Some(index);
+                            }
+                        });
+                    });
+                    let weight = translator.t("weight");
+                    SliderField::new(
+                        weight.to_owned(),
+                        Bind::bound(&mut choice.weight),
+                        0.1..=10.0,
+                    )
+                    .layout(SliderFieldLayout::Inline)
+                    .scale(SliderScale::Log)
+                    .step(0.1)
+                    .show(ui);
+                });
             });
         }
         if let Some(index) = removed {
@@ -234,9 +271,9 @@ impl BrushPanel {
                 weight: 1.0,
             });
         }
-        ui.separator();
 
         let draft = &mut self.draft;
+        kit::section(ui, &t("Placement"));
         slider(
             ui,
             &t("Density (per 100 m²)"),
@@ -298,14 +335,15 @@ impl BrushPanel {
             high = high.max(low);
         }
         draft.scale = [low.min(high), high];
-        Text::new(t("Alignment")).show(ui);
+        kit::section(ui, &t("Alignment"));
         let aligns = [
             Entry::new(Align::Upright, t("Upright")),
             Entry::new(Align::Slope, t("Follow slope")),
         ];
-        Segmented::new(t("Alignment"), Bind::bound(&mut draft.align), &aligns).show(ui);
-        ui.add_space(6.0);
-        Text::new(t("Exclusions")).show(ui);
+        Segmented::new(t("Alignment"), Bind::bound(&mut draft.align), &aligns)
+            .sizing(Sizing::FillWidth)
+            .show(ui);
+        kit::section(ui, &t("Exclusions"));
         slider(
             ui,
             &t("Steepest slope"),
