@@ -13,6 +13,7 @@ use crate::mesh::{Material, Meshes, p3, xz};
 use crate::paths::{Graded, Surfaces};
 use crate::profile::{self, LEVEL_HEIGHT, Profile, ProfileOptions};
 use crate::roundabout::{self, RoundaboutLayout};
+use crate::skirt;
 use crate::stroke::Point;
 
 /// Spacing of mesh cross-sections along segments.
@@ -27,11 +28,15 @@ const LINE_WIDTH: f64 = 0.15;
 const DASH: f64 = 3.0;
 const GAP: f64 = 6.0;
 const DECK_DEPTH: f64 = 0.6;
+/// A footbridge is a much thinner slab.
+const PATH_DECK_DEPTH: f64 = 0.2;
 /// Elevated roads higher than this above ground are carried by a bridge.
 const BRIDGE_GAP: f64 = 1.5;
-const PATH_GAP: f64 = 0.3;
+/// Footpaths closer than this to dry ground stay on it, without a deck.
+const PATH_GAP: f64 = 1.0;
 const PILLAR_SPACING: f64 = 20.0;
 const PILLAR_HALF: f64 = 0.6;
+const PATH_PILLAR_HALF: f64 = 0.25;
 
 /// Something the builder could not do as asked.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,6 +80,15 @@ fn over_water(terrain: &dyn Terrain, p: Point) -> bool {
         (Some(ground), Some(water)) => water > ground,
         _ => false,
     }
+}
+
+/// Whether a surface at `height` over `p` has to be carried by a deck: over water, off the
+/// map, or more than `gap` above the ground.
+fn needs_deck(terrain: &dyn Terrain, p: Point, height: f64, gap: Option<f64>) -> bool {
+    over_water(terrain, p)
+        || terrain
+            .height(p.x, p.z)
+            .is_none_or(|g| gap.is_some_and(|gap| height - g > gap))
 }
 
 /// One cross-section of a segment.
@@ -211,10 +225,7 @@ fn sections(
                 true => Some(PATH_GAP),
                 false => elevated.then_some(BRIDGE_GAP),
             };
-            let bridge = over_water(terrain, point)
-                || terrain
-                    .height(point.x, point.z)
-                    .is_none_or(|g| gap.is_some_and(|gap| height - g > gap));
+            let bridge = needs_deck(terrain, point, height, gap);
             Section {
                 point,
                 dir,
@@ -237,7 +248,7 @@ impl RoadGeometry {
     }
 
     /// Adds a footpath element, cut back to the edges of the roads it meets.
-    fn merge_trimmed(&mut self, part: Self, surfaces: &Surfaces, level: i8) {
+    fn merge_trimmed(&mut self, part: Self, terrain: &dyn Terrain, surfaces: &Surfaces, level: i8) {
         for (material, mesh) in part.meshes.0 {
             if material == Material::Footpath {
                 for t in mesh.triangles() {
@@ -254,12 +265,18 @@ impl RoadGeometry {
         }
         for f in part.earthworks.footprints {
             for piece in surfaces.trim(level, f.triangle) {
-                self.footprint(piece, f.cut_only);
+                // Over water there is nothing to cut, and a footprint would grow a wall.
+                if !piece.iter().any(|&p| over_water(terrain, xz(p))) {
+                    self.footprint(piece, f.cut_only);
+                }
             }
         }
+        // The slab is closed around what is left, so it ends at the side of a road.
+        let first = self.decks.len();
         for t in part.decks {
             self.decks.extend(surfaces.trim(level, t));
         }
+        self.close_decks(first, PATH_DECK_DEPTH);
         self.junctions.extend(part.junctions);
         self.warnings.extend(part.warnings);
     }
@@ -277,20 +294,57 @@ impl RoadGeometry {
         }
     }
 
-    /// Underside and sides of a bridge deck below the edges `pairs`.
+    /// Top of a bridge deck between the edges `pairs`; see [`Self::close_decks`].
     fn deck(&mut self, pairs: &[([f64; 3], [f64; 3])]) {
-        let low = |p: [f64; 3]| [p[0], p[1] - DECK_DEPTH, p[2]];
         for w in pairs.windows(2) {
             let ((l0, r0), (l1, r1)) = (w[0], w[1]);
             self.decks.push([l0, r0, r1]);
             self.decks.push([l0, r1, l1]);
-            let m = Material::Concrete;
-            self.meshes
-                .quad(m, [low(l0), low(r0), low(r1), low(l1)], [0.0, -1.0, 0.0]);
-            let out = [l0[0] - r0[0], 0.0, l0[2] - r0[2]];
-            self.meshes.quad(m, [l0, l1, low(l1), low(l0)], out);
-            let out = [-out[0], 0.0, -out[2]];
-            self.meshes.quad(m, [r0, r1, low(r1), low(r0)], out);
+        }
+    }
+
+    /// Underside of the deck tops added from `first` on, and a side face along every edge of
+    /// their outline, `depth` metres down.
+    fn close_decks(&mut self, first: usize, depth: f64) {
+        let low = |p: [f64; 3]| [p[0], p[1] - depth, p[2]];
+        // Millimetres, to match the corners that neighbouring triangles share.
+        let key = |p: [f64; 3]| p.map(|v| (v * 1000.0).round() as i64);
+        let tops = self.decks.get(first..).unwrap_or_default();
+        let mut edges = BTreeMap::new();
+        for &t in tops {
+            let [a, b, c] = t.map(xz);
+            if geom::cross(geom::sub(b, a), geom::sub(c, a)).abs() < 1e-6 {
+                continue;
+            }
+            let under = t.map(low);
+            self.meshes.quad(
+                Material::Concrete,
+                [under[0], under[1], under[2], under[2]],
+                [0.0, -1.0, 0.0],
+            );
+            for i in 0..3 {
+                let (p, q, inner) = (t[i], t[(i + 1) % 3], t[(i + 2) % 3]);
+                let ends = (key(p).min(key(q)), key(p).max(key(q)));
+                if ends.0 != ends.1 {
+                    edges.entry(ends).or_insert((p, q, inner, 0)).3 += 1;
+                }
+            }
+        }
+        for (p, q, inner, uses) in edges.into_values() {
+            if uses > 1 {
+                continue;
+            }
+            let normal = perp(geom::unit(geom::sub(xz(q), xz(p))));
+            let away = if geom::dot(normal, geom::sub(xz(inner), xz(p))) > 0.0 {
+                geom::neg(normal)
+            } else {
+                normal
+            };
+            self.meshes.quad(
+                Material::Concrete,
+                [p, q, low(q), low(p)],
+                [away.x, 0.0, away.z],
+            );
         }
     }
 
@@ -354,6 +408,14 @@ impl RoadGeometry {
                     .zip(edge(s, |s| side * (half + width(s)), SIDEWALK_RISE))
                     .collect();
                 self.meshes.strip(Material::Sidewalk, &walk);
+                // The kerb at the back, down to where the skirt under it starts.
+                let back: Vec<_> = walk.iter().map(|w| w.1).collect();
+                for (w, section) in back.windows(2).zip(s) {
+                    let low = |p: [f64; 3]| [p[0], p[1] - SIDEWALK_RISE, p[2]];
+                    let out = geom::scale(perp(section.dir), side);
+                    let face = [w[0], w[1], low(w[1]), low(w[0])];
+                    self.meshes.quad(Material::Skirt, face, [out.x, 0.0, out.z]);
+                }
             }
         }
 
@@ -400,7 +462,14 @@ impl RoadGeometry {
         self.profile.height(segment, distance * scale)
     }
 
-    fn junction(&mut self, network: &Network, junction: Junction, bridge: bool) {
+    /// `bridge` puts a deck under the junction, `grounded` keeps its earthworks; a junction
+    /// half over water has both.
+    fn junction(
+        &mut self,
+        network: &Network,
+        junction: Junction,
+        (bridge, grounded): (bool, bool),
+    ) {
         let heights: Vec<f64> = junction
             .arms
             .iter()
@@ -451,13 +520,8 @@ impl RoadGeometry {
             self.meshes.surface(material, t);
             if bridge {
                 self.decks.push(t);
-                let low = t.map(|p| [p[0], p[1] - DECK_DEPTH, p[2]]);
-                self.meshes.quad(
-                    Material::Concrete,
-                    [low[0], low[1], low[2], low[2]],
-                    [0.0, -1.0, 0.0],
-                );
-            } else {
+            }
+            if grounded {
                 self.footprint(t, !paved);
             }
         }
@@ -470,7 +534,12 @@ impl RoadGeometry {
                 })
                 .collect();
             self.meshes.strip(Material::Sidewalk, &pairs);
-            if !bridge {
+            if bridge {
+                let flat = |p: [f64; 3]| [p[0], p[1] - SIDEWALK_RISE, p[2]];
+                let under: Vec<_> = pairs.iter().map(|&(l, r)| (flat(l), flat(r))).collect();
+                self.deck(&under);
+            }
+            if grounded {
                 self.footprint_strip(&pairs, false);
             }
         }
@@ -683,6 +752,11 @@ impl RoadGeometry {
                             .is_some_and(|&h| h < deck - 2.0)
                 })
         };
+        let (half, depth) = if run.segment.kind.is_path() {
+            (PATH_PILLAR_HALF, PATH_DECK_DEPTH)
+        } else {
+            (PILLAR_HALF, DECK_DEPTH)
+        };
         let mut next = PILLAR_SPACING * 0.5;
         let mut found: Vec<(Point, f64, f64)> = Vec::new();
         let mut skipped = false;
@@ -710,7 +784,7 @@ impl RoadGeometry {
                 (s.bridge && !blocked(s.point, s.height)).then_some((
                     s.point,
                     ground,
-                    s.height - DECK_DEPTH,
+                    s.height - depth,
                 ))
             });
             match spot {
@@ -720,7 +794,7 @@ impl RoadGeometry {
             }
         }
         for (p, ground, top) in found {
-            let h = PILLAR_HALF;
+            let h = half;
             self.pillars.push(Pillar {
                 centre: p,
                 half: h,
@@ -821,18 +895,25 @@ pub fn build(
             })
         };
 
-    let bridge_at = |out: &RoadGeometry, terrain: &dyn Terrain, id: NodeId| -> bool {
-        let Ok(node) = network.node(id) else {
-            return false;
+    // Whether any of a junction needs a deck, and whether any of it rests on the ground.
+    let support = |out: &RoadGeometry, terrain: &dyn Terrain, j: &Junction| -> (bool, bool) {
+        let Ok(node) = network.node(j.node) else {
+            return (false, true);
         };
-        let height = out.profile.nodes.get(&id).copied().unwrap_or_default();
-        over_water(terrain, node.position)
-            || terrain
-                .height(node.position.x, node.position.z)
-                .is_none_or(|g| {
-                    (node.level > 0 && height - g > BRIDGE_GAP)
-                        || (is_path(id) && height - g > PATH_GAP)
-                })
+        let height = out.profile.nodes.get(&j.node).copied().unwrap_or_default();
+        let gap = if is_path(j.node) {
+            Some(PATH_GAP)
+        } else {
+            (node.level > 0).then_some(BRIDGE_GAP)
+        };
+        let decked: Vec<bool> = j
+            .polygon
+            .iter()
+            .map(|v| v.point)
+            .chain([node.position])
+            .map(|p| needs_deck(terrain, p, height, gap))
+            .collect();
+        (decked.contains(&true), decked.contains(&false))
     };
 
     // Roads first: footpaths are then laid on the ground the roads leave.
@@ -841,16 +922,23 @@ pub fn build(
     let level_of = |node: NodeId| network.node(node).map_or(0, |n| n.level);
     for j in junctions {
         let (level, mark) = (level_of(j.node), out.meshes.marks());
-        let bridge = bridge_at(&out, terrain, j.node);
-        out.junction(network, j, bridge);
+        let (on, first) = (support(&out, terrain, &j), out.decks.len());
+        out.junction(network, j, on);
+        out.close_decks(first, DECK_DEPTH);
         if paved {
             out.meshes.tops_since(&mark, |t| surfaces.add(level, t));
         }
     }
     for r in roundabouts {
         let (level, mark) = (level_of(r.node), out.meshes.marks());
-        let bridge = bridge_at(&out, terrain, r.node);
+        let bridge = network.node(r.node).is_ok_and(|node| {
+            let height = out.profile.nodes.get(&r.node).copied().unwrap_or_default();
+            let gap = (node.level > 0).then_some(BRIDGE_GAP);
+            needs_deck(terrain, node.position, height, gap)
+        });
+        let first = out.decks.len();
         out.roundabout(network, r, bridge);
+        out.close_decks(first, DECK_DEPTH);
         if paved {
             out.meshes.tops_since(&mark, |t| surfaces.add(level, t));
         }
@@ -861,8 +949,9 @@ pub fn build(
             continue;
         }
         let road = run(&mut out, terrain, id)?;
-        let mark = out.meshes.marks();
+        let (mark, first) = (out.meshes.marks(), out.decks.len());
         out.segment(&road, network.traffic());
+        out.close_decks(first, DECK_DEPTH);
         if paved {
             let level = segment.level;
             let ramp = level_of(segment.a) != level || level_of(segment.b) != level;
@@ -892,9 +981,9 @@ pub fn build(
         for j in path_junctions {
             let level = level_of(j.node);
             let mut part = out.part();
-            let bridge = bridge_at(&part, &graded, j.node);
-            part.junction(network, j, bridge);
-            out.merge_trimmed(part, &surfaces, level);
+            let on = support(&part, &graded, &j);
+            part.junction(network, j, on);
+            out.merge_trimmed(part, terrain, &surfaces, level);
         }
         for (id, segment) in network.segments() {
             if !segment.kind.is_path() {
@@ -903,12 +992,14 @@ pub fn build(
             let path = run(&mut out, &graded, id)?;
             let mut part = out.part();
             part.segment(&path, network.traffic());
-            out.merge_trimmed(part, &surfaces, segment.level);
+            out.merge_trimmed(part, terrain, &surfaces, segment.level);
             runs.push(path);
         }
     }
     for run in &runs {
         out.pillars(run, &runs, terrain);
     }
+    let graded = Graded::new(terrain, &out.earthworks);
+    skirt::add(&mut out.meshes, &out.earthworks.footprints, &graded);
     Ok(out)
 }

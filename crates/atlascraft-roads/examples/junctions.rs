@@ -163,6 +163,7 @@ fn render() -> Result<String, RoadError> {
                 Material::Sidewalk => "#c9c6bd",
                 Material::Island => "#d9b25c",
                 Material::Concrete => "#8f8f96",
+                Material::Skirt => "#6c7450",
             };
             let points = p.map(|v| {
                 format!(

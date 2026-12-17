@@ -546,7 +546,11 @@ pub(crate) fn build(
                 let at = [p[0], p[2]];
                 layer.reads.extend(chunks_around(at, at, 2.0 * cell, span));
             }
-            if !matches!(material, Material::Marking | Material::Concrete) {
+            let flat = matches!(
+                material,
+                Material::Marking | Material::Concrete | Material::Skirt
+            );
+            if !flat {
                 layer
                     .surface
                     .add(corners.iter().map(|p| [p[0], p[2]]).collect());

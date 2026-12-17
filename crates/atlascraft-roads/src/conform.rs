@@ -163,7 +163,7 @@ impl Earthworks {
             }
             sample.add(f, p, SHOULDER, self.cut_run, self.fill_run, None);
         }
-        sample.height(ground)
+        sample.height(ground, SHOULDER)
     }
 }
 
@@ -179,6 +179,10 @@ struct Sample {
     ceiling: f64,
     lower: f64,
     upper: f64,
+    /// Distance from the shoulder of the footprint that sets `lower`, and of the one that sets
+    /// `upper`.
+    lower_from: f64,
+    upper_from: f64,
 }
 
 impl Default for Sample {
@@ -189,6 +193,8 @@ impl Default for Sample {
             ceiling: f64::INFINITY,
             lower: f64::NEG_INFINITY,
             upper: f64::INFINITY,
+            lower_from: f64::INFINITY,
+            upper_from: f64::INFINITY,
         }
     }
 }
@@ -221,7 +227,10 @@ impl Sample {
             // Slopes steepen towards the farthest reach, so that a tall one meets the ground
             // instead of ending in a step.
             let steepen = 1.0 / (1.0 - (distance / MAX_REACH).powi(4));
-            self.upper = self.upper.min(level + outer / cut_run * steepen);
+            let cut = level + outer / cut_run * steepen;
+            if cut < self.upper || (cut <= self.upper && outer < self.upper_from) {
+                (self.upper, self.upper_from) = (cut, outer);
+            }
             if !f.cut_only {
                 let mut fill = level - outer / fill_run * steepen;
                 // An embankment that would run into water comes down to its edge instead,
@@ -230,20 +239,42 @@ impl Sample {
                     let part = water.distance / (water.distance + outer);
                     fill = fill.min(water.level + (level - water.level) * part);
                 }
-                self.lower = self.lower.max(fill);
+                if fill > self.lower || (fill >= self.lower && outer < self.lower_from) {
+                    (self.lower, self.lower_from) = (fill, outer);
+                }
             }
         }
     }
 
-    fn height(&self, ground: f64) -> f64 {
+    /// `shoulder` is the one the footprints were added with.
+    fn height(&self, ground: f64, shoulder: f64) -> f64 {
         let roads = match self.flat {
             Some((_, level)) => level,
-            None if self.lower > self.upper => 0.5 * (self.lower + self.upper),
+            // An embankment meets a cutting: a slope from one bed to the other, each side
+            // counting more the nearer it is, so that it joins both without a step.
+            None if self.lower > self.upper => {
+                let share = self.lower_from / (self.lower_from + self.upper_from).max(1e-9);
+                self.lower + (self.upper - self.lower) * share
+            }
             None => ground.max(self.lower).min(self.upper),
         };
-        self.cap
-            .map_or(roads, |(_, level)| roads.min(level))
-            .min(self.ceiling)
+        let height = match (self.flat, self.cap) {
+            // A footpath running below a road must not pull the road bed down with it: between
+            // the two the ground goes from one to the other. The ceiling still keeps it under
+            // both.
+            (Some((road, _)), Some((path, level))) if level < roads => {
+                let near_road = (shoulder - road) * path;
+                let near_path = (shoulder - path) * road;
+                if near_road + near_path > 1e-9 {
+                    (roads * near_road + level * near_path) / (near_road + near_path)
+                } else {
+                    level
+                }
+            }
+            (_, Some((_, level))) => roads.min(level),
+            _ => roads,
+        };
+        height.min(self.ceiling)
     }
 
     /// Whether the place is on the road bed or a footpath.
@@ -285,11 +316,20 @@ impl Earthworks {
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &h| {
                 (lo.min(h), hi.max(h))
             });
+        // Where an embankment and a cutting meet, each counts even off the ground: reach as far
+        // as the beds of other footprints too.
+        let (low, high) = self
+            .footprints
+            .iter()
+            .flat_map(|f| f.triangle)
+            .fold((low, high), |(lo, hi), p| {
+                (lo.min(p[1] - BED), hi.max(p[1] - BED))
+            });
         let shoulder = SHOULDER.max(grid.spacing * SHOULDER_CELLS);
         let mut samples = vec![Sample::default(); ground.len()];
         let last = grid.side.saturating_sub(1) as f64;
         for f in &self.footprints {
-            if low > high {
+            if !ground.iter().any(|h| h.is_finite()) {
                 break;
             }
             let levels = f.triangle.map(|p| p[1] - BED);
@@ -339,7 +379,7 @@ impl Earthworks {
             .zip(ground)
             .map(|(sample, &ground)| Graded {
                 height: if ground.is_finite() {
-                    sample.height(ground)
+                    sample.height(ground, shoulder)
                 } else {
                     ground
                 },

@@ -15,6 +15,8 @@ pub enum Material {
     Island,
     /// Bridge decks and pillars.
     Concrete,
+    /// Sides of surfaces on the ground, reaching down into it.
+    Skirt,
 }
 
 /// Positions are kept in double precision; renderers should make them

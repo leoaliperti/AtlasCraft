@@ -1,7 +1,7 @@
 //! Behaviour of the road graph and the geometry built from it.
 
 use atlascraft_roads::Terrain;
-use atlascraft_roads::conform::Grid;
+use atlascraft_roads::conform::{Earthworks, Footprint, Grid};
 use atlascraft_roads::graph::{
     CornerStyle, Elevation, Network, NodeId, NodeProperties, RoadError, Roundabout, SegmentKind,
     Sidewalk, StrokeSpec, TrafficSide,
@@ -704,5 +704,147 @@ fn hilly_junctions_are_level_whole_and_above_the_ground() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+/// A trough of water along x = 0.
+struct Trough;
+
+impl Terrain for Trough {
+    fn height(&self, x: f64, _: f64) -> Option<f64> {
+        Some(if x.abs() < 30.0 { -3.0 } else { 1.0 })
+    }
+
+    fn water(&self, x: f64, _: f64) -> Option<f64> {
+        (x.abs() < 30.0).then_some(0.0)
+    }
+}
+
+#[test]
+fn bridge_junctions_are_closed_around_their_outline() -> TestResult {
+    let depth_of = |spec: &StrokeSpec| -> Result<f64, RoadError> {
+        let mut net = Network::default();
+        net.add_stroke(&[pt(-50.0, 0.0), pt(50.0, 0.0)], spec)?;
+        net.add_stroke(&[pt(0.0, -20.0), pt(0.0, 20.0)], spec)?;
+        let out = build(&net, &Trough, ProfileOptions::default())?;
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-3);
+        let faces = triangles(&out, Material::Concrete);
+        // How far the side face hanging from the edge `p q` goes down.
+        let side = |p: [f64; 3], q: [f64; 3]| {
+            let drop = |c: &[f64; 3]| {
+                let top = [p, q]
+                    .into_iter()
+                    .find(|v| (v[0] - c[0]).hypot(v[2] - c[2]) < 1e-3)?;
+                (top[1] - c[1] > 0.05).then_some(top[1] - c[1])
+            };
+            faces
+                .iter()
+                .filter(|f| [p, q].iter().all(|&v| f.iter().any(|&c| near(c, v))))
+                .find_map(|f| f.iter().find_map(drop))
+        };
+        let edges: Vec<_> = out
+            .decks
+            .iter()
+            .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
+            .collect();
+        let mut depth: f64 = 0.0;
+        let mut at_junction = 0;
+        for &(p, q) in &edges {
+            let uses = edges
+                .iter()
+                .filter(|&&(a, b)| (near(a, p) && near(b, q)) || (near(a, q) && near(b, p)))
+                .count();
+            if uses == 1 {
+                let found = side(p, q);
+                assert!(found.is_some(), "open deck edge from {p:?} to {q:?}");
+                depth = depth.max(found.unwrap_or_default());
+                at_junction += usize::from(p[0].hypot(p[2]) < 6.0);
+            }
+        }
+        assert!(at_junction > 0, "the junction is carried by a deck");
+        Ok(depth)
+    };
+    let footbridge = depth_of(&StrokeSpec::new(SegmentKind::Path { width: 1.5 }))?;
+    assert!(footbridge < depth_of(&road(1, 1))?);
+    Ok(())
+}
+
+#[test]
+fn a_road_above_a_path_slopes_down_to_it_without_steps() {
+    // A road 5 m up and a footpath at ground level beside it, 6 m between their edges.
+    let strip = |z: f64, y: f64, cut_only: bool| {
+        let corner = |x: f64, z: f64| [x, y, z];
+        let (a, b) = (corner(0.0, z), corner(40.0, z));
+        let (c, d) = (corner(40.0, z + 2.0), corner(0.0, z + 2.0));
+        [[a, b, c], [a, c, d]].map(|triangle| Footprint { triangle, cut_only })
+    };
+    let works = Earthworks {
+        footprints: [strip(10.0, 5.0, false), strip(18.0, 0.0, true)].concat(),
+        ..Earthworks::default()
+    };
+    let grid = Grid {
+        origin: pt(0.0, 0.0),
+        spacing: 1.0,
+        side: 40,
+    };
+    let graded = works.grade(grid, &vec![0.0; grid.side * grid.side], &[]);
+    let across: Vec<f64> = (10..20)
+        .map(|iz| graded[iz * grid.side + 20].height)
+        .collect();
+    assert!(across[0] > 4.8 && across[9] < 0.0, "{across:?}");
+    for pair in across.windows(2) {
+        assert!((pair[1] - pair[0]).abs() < 2.0, "step in {across:?}");
+    }
+}
+
+#[test]
+fn every_edge_above_the_ground_has_a_skirt_reaching_it() -> TestResult {
+    // A road and footpaths across a steep, rolling side slope: paths never fill, so their lower
+    // edges stand free, and each digs beside the others.
+    let slope = |x: f64, z: f64| 0.6 * z + 2.0 * (x / 8.0).sin();
+    let terrain = |x: f64, z: f64| Some(slope(x, z));
+    let mut net = Network::default();
+    let path = StrokeSpec::new(SegmentKind::Path { width: 3.0 });
+    net.add_stroke(
+        &[pt(20.0, 30.0), pt(60.0, 34.0), pt(90.0, 50.0)],
+        &road(1, 1),
+    )?;
+    net.add_stroke(&[pt(20.0, 39.0), pt(60.0, 44.0), pt(80.0, 62.0)], &path)?;
+    net.add_stroke(&[pt(20.0, 70.0), pt(90.0, 75.0)], &path)?;
+    let out = build(&net, &terrain, ProfileOptions::default())?;
+    let grid = Grid {
+        origin: pt(0.0, 0.0),
+        spacing: 1.0,
+        side: 120,
+    };
+    let ground: Vec<f64> = (0..grid.side * grid.side)
+        .map(|i| slope((i % grid.side) as f64, (i / grid.side) as f64))
+        .collect();
+    let graded = out.earthworks.grade(grid, &ground, &[]);
+    let height = |ix: usize, iz: usize| graded[iz * grid.side + ix].height;
+    let under = |x: f64, z: f64| {
+        let (ix, iz, tx, tz) = (x as usize, z as usize, x.fract(), z.fract());
+        let near = height(ix, iz) * (1.0 - tx) + height(ix + 1, iz) * tx;
+        let far = height(ix, iz + 1) * (1.0 - tx) + height(ix + 1, iz + 1) * tx;
+        near * (1.0 - tz) + far * tz
+    };
+    let positions = |m| out.meshes.0.get(&m).map(|mesh| mesh.positions.as_slice());
+    let skirt = positions(Material::Skirt).ok_or(RoadError::Invalid("no skirt"))?;
+    let mut free = 0;
+    for material in [Material::Asphalt, Material::Footpath] {
+        for p in positions(material).ok_or(RoadError::Invalid("no surface"))? {
+            let ground = under(p[0], p[2]);
+            if p[1] - ground > 0.3 {
+                free += 1;
+                assert!(
+                    skirt
+                        .iter()
+                        .any(|s| (s[0] - p[0]).hypot(s[2] - p[2]) < 0.01 && s[1] < ground),
+                    "open under {p:?}, ground {ground}"
+                );
+            }
+        }
+    }
+    assert!(free > 0);
     Ok(())
 }

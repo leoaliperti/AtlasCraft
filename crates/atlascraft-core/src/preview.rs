@@ -126,6 +126,7 @@ pub fn road_color(material: Material) -> [u8; 3] {
         Material::Sidewalk => [188, 186, 180],
         Material::Island => [104, 146, 72],
         Material::Concrete => [150, 148, 142],
+        Material::Skirt => [108, 116, 80],
     }
 }
 

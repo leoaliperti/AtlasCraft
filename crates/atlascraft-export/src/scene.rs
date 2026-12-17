@@ -113,6 +113,7 @@ fn surface_name(surface: Surface) -> &'static str {
         Surface::Sidewalk => "sidewalk",
         Surface::Island => "traffic-island",
         Surface::Concrete => "bridge-concrete",
+        Surface::Skirt => "road-side",
     }
 }
 

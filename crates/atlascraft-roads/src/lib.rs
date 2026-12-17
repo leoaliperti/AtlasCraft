@@ -13,6 +13,7 @@ mod paths;
 pub mod profile;
 pub mod roundabout;
 pub mod scene;
+mod skirt;
 pub mod stroke;
 
 /// Ground heights supplied by the caller.
