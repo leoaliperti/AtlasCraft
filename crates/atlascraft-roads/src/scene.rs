@@ -10,12 +10,16 @@ use crate::graph::{
 };
 use crate::junction::{self, Junction};
 use crate::mesh::{Material, Meshes, p3, xz};
-use crate::profile::{self, Profile, ProfileOptions};
+use crate::paths::{Graded, Surfaces};
+use crate::profile::{self, LEVEL_HEIGHT, Profile, ProfileOptions};
 use crate::roundabout::{self, RoundaboutLayout};
 use crate::stroke::Point;
 
 /// Spacing of mesh cross-sections along segments.
 const MESH_STEP: f64 = 2.0;
+/// Largest change of direction between cross-sections, unless they get this close.
+const MAX_TURN_DEGREES: f64 = 6.0;
+const MIN_STEP: f64 = 0.1;
 const SIDEWALK_RISE: f64 = 0.12;
 const ISLAND_RISE: f64 = 0.15;
 const PAINT_LIFT: f64 = 0.02;
@@ -110,6 +114,50 @@ impl Run<'_> {
     }
 }
 
+/// One side of a run of cross-sections, `offset` from the centre. Where a bend is tighter
+/// than the offset the inner edge would run backwards and fold over, so it stops instead.
+fn edge(sections: &[Section], offset: impl Fn(&Section) -> f64, lift: f64) -> Vec<[f64; 3]> {
+    let behind = |from: [f64; 3], to: [f64; 3], dir: Point| {
+        geom::dot(geom::sub(xz(to), xz(from)), dir) < 0.0
+    };
+    let mut points: Vec<[f64; 3]> = Vec::with_capacity(sections.len());
+    for s in sections {
+        let next = s.at(offset(s), lift);
+        let kept = points.last().filter(|&&last| behind(last, next, s.dir));
+        points.push(kept.copied().unwrap_or(next));
+    }
+    // The last point stays exact, so that the next piece of road meets it.
+    if let (Some(end), Some(s)) = (points.last_mut(), sections.last()) {
+        *end = s.at(offset(s), lift);
+    }
+    if let Some(&end) = points.last() {
+        for (p, s) in points.iter_mut().zip(sections).rev().skip(1) {
+            if !behind(*p, end, s.dir) {
+                break;
+            }
+            *p = end;
+        }
+    }
+    points
+}
+
+/// Both sides of a run of cross-sections, as pairs.
+fn band(sections: &[Section], from: f64, to: f64, lift: f64) -> Vec<([f64; 3], [f64; 3])> {
+    edge(sections, |_| from, lift)
+        .into_iter()
+        .zip(edge(sections, |_| to, lift))
+        .collect()
+}
+
+/// Length of a segment as its profile measures it.
+fn profile_length(profile: &Profile, id: SegmentId, fallback: f64) -> f64 {
+    profile
+        .segments
+        .get(&id)
+        .and_then(|p| p.last())
+        .map_or(fallback, |p| p.distance)
+}
+
 /// Cut lengths at both ends of every segment.
 type Cuts = BTreeMap<SegmentId, (f64, f64)>;
 
@@ -121,8 +169,8 @@ fn sections(
     cuts: (f64, f64),
 ) -> Result<Vec<Section>, RoadError> {
     let segment = network.segment(id)?;
-    let line = network.centerline(id)?;
-    let total = geom::length_of(&line);
+    let path = network.path(id)?;
+    let total = path.length();
     let (cut_a, cut_b) = cuts;
     let span = (total - cut_a - cut_b).max(0.0);
     let steps = (span / MESH_STEP).ceil().max(1.0) as u32;
@@ -133,16 +181,30 @@ fn sections(
     let elevated = segment.level > 0
         || network.node(segment.a)?.level > 0
         || network.node(segment.b)?.level > 0;
-    let profile_length = profile
-        .segments
-        .get(&id)
-        .and_then(|p| p.last())
-        .map_or(total, |p| p.distance);
-    Ok((0..=steps)
-        .map(|i| {
-            let t = f64::from(i) / f64::from(steps);
-            let distance = cut_a + span * t;
-            let (point, dir) = geom::frame_at(&line, distance);
+    let profile_length = profile_length(profile, id, total);
+    // Even steps, halved further where the road turns sharply.
+    let min_cos = MAX_TURN_DEGREES.to_radians().cos();
+    let at = |i: u32| cut_a + span * f64::from(i) / f64::from(steps);
+    let mut stations = vec![cut_a];
+    let mut pending: Vec<f64> = (1..=steps).rev().map(at).collect();
+    while let (Some(&last), Some(&next)) = (stations.last(), pending.last()) {
+        let turn = geom::dot(path.frame_at(last).1, path.frame_at(next).1);
+        if turn < min_cos && next - last > MIN_STEP * 2.0 {
+            pending.push((last + next) * 0.5);
+        } else {
+            stations.push(next);
+            pending.pop();
+        }
+    }
+    Ok(stations
+        .into_iter()
+        .map(|distance| {
+            let t = if span > 0.0 {
+                (distance - cut_a) / span
+            } else {
+                0.0
+            };
+            let (point, dir) = path.frame_at(distance);
             let height = profile.height(id, distance * profile_length / total.max(1e-9));
             // Footpaths are never filled under, so they need a deck much sooner.
             let gap = match segment.kind.is_path() {
@@ -166,6 +228,42 @@ fn sections(
 }
 
 impl RoadGeometry {
+    /// An empty geometry sharing the heights, to build one footpath element into.
+    fn part(&self) -> Self {
+        Self {
+            profile: self.profile.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// Adds a footpath element, cut back to the edges of the roads it meets.
+    fn merge_trimmed(&mut self, part: Self, surfaces: &Surfaces, level: i8) {
+        for (material, mesh) in part.meshes.0 {
+            if material == Material::Footpath {
+                for t in mesh.triangles() {
+                    for piece in surfaces.trim(level, t) {
+                        self.meshes.surface(material, piece);
+                    }
+                }
+            } else {
+                let all = self.meshes.0.entry(material).or_default();
+                let first = all.positions.len() as u32;
+                all.positions.extend(mesh.positions);
+                all.indices.extend(mesh.indices.iter().map(|i| i + first));
+            }
+        }
+        for f in part.earthworks.footprints {
+            for piece in surfaces.trim(level, f.triangle) {
+                self.footprint(piece, f.cut_only);
+            }
+        }
+        for t in part.decks {
+            self.decks.extend(surfaces.trim(level, t));
+        }
+        self.junctions.extend(part.junctions);
+        self.warnings.extend(part.warnings);
+    }
+
     fn footprint(&mut self, triangle: [[f64; 3]; 3], cut_only: bool) {
         self.earthworks
             .footprints
@@ -199,14 +297,12 @@ impl RoadGeometry {
     fn line(&mut self, sections: &[Section], offset: f64, dashed: bool) {
         let start = sections.first().map_or(0.0, |s| s.distance);
         let end = sections.last().map_or(0.0, |s| s.distance);
-        let pair = |s: &Section| {
-            (
-                s.at(offset - LINE_WIDTH * 0.5, PAINT_LIFT),
-                s.at(offset + LINE_WIDTH * 0.5, PAINT_LIFT),
-            )
+        let pairs = |sections: &[Section]| {
+            let half = LINE_WIDTH * 0.5;
+            band(sections, offset - half, offset + half, PAINT_LIFT)
         };
         if !dashed {
-            let pairs: Vec<_> = sections.iter().map(pair).collect();
+            let pairs = pairs(sections);
             self.meshes.strip(Material::Marking, &pairs);
             return;
         }
@@ -217,6 +313,7 @@ impl RoadGeometry {
             let t = ((d - a.distance) / (b.distance - a.distance).max(1e-9)).clamp(0.0, 1.0);
             Some(Section {
                 point: geom::lerp(a.point, b.point, t),
+                dir: geom::unit(geom::lerp(a.dir, b.dir, t)),
                 height: a.height + (b.height - a.height) * t,
                 ..*a
             })
@@ -224,7 +321,15 @@ impl RoadGeometry {
         let mut d = start + GAP * 0.5;
         while d + DASH <= end {
             if let (Some(a), Some(b)) = (at(d), at(d + DASH)) {
-                self.meshes.strip(Material::Marking, &[pair(&a), pair(&b)]);
+                // Follow the bend with the sections the dash passes over.
+                let mut dash = vec![a];
+                dash.extend(
+                    sections
+                        .iter()
+                        .filter(|s| s.distance > d && s.distance < d + DASH),
+                );
+                dash.push(b);
+                self.meshes.strip(Material::Marking, &pairs(&dash));
             }
             d += DASH + GAP;
         }
@@ -239,32 +344,23 @@ impl RoadGeometry {
             Material::Asphalt
         };
         let s = &run.sections;
-        let pairs: Vec<_> = s
-            .iter()
-            .map(|s| (s.at(-half, 0.0), s.at(half, 0.0)))
-            .collect();
-        self.meshes.strip(surface, &pairs);
+        self.meshes.strip(surface, &band(s, -half, half, 0.0));
 
         for side in [-1.0, 1.0] {
             let width = |s: &Section| if side < 0.0 { s.walk.0 } else { s.walk.1 };
             if s.iter().any(|s| width(s) > 0.0) {
-                let walk: Vec<_> = s
-                    .iter()
-                    .map(|s| {
-                        (
-                            s.at(side * half, SIDEWALK_RISE),
-                            s.at(side * (half + width(s)), SIDEWALK_RISE),
-                        )
-                    })
+                let walk: Vec<_> = edge(s, |_| side * half, SIDEWALK_RISE)
+                    .into_iter()
+                    .zip(edge(s, |s| side * (half + width(s)), SIDEWALK_RISE))
                     .collect();
                 self.meshes.strip(Material::Sidewalk, &walk);
             }
         }
 
         // Deck or earthworks, sidewalks included.
-        let full: Vec<_> = s
-            .iter()
-            .map(|s| (s.at(-half - s.walk.0, 0.0), s.at(half + s.walk.1, 0.0)))
+        let full: Vec<_> = edge(s, |s| -half - s.walk.0, 0.0)
+            .into_iter()
+            .zip(edge(s, |s| half + s.walk.1, 0.0))
             .collect();
         for i in 1..s.len() {
             // A stretch with one end on a bridge gets both, so that the two always overlap.
@@ -293,23 +389,22 @@ impl RoadGeometry {
         }
     }
 
+    /// Height of the profile at `cut` metres of centre line from `node`.
+    fn arm_height(&self, network: &Network, segment: SegmentId, node: NodeId, cut: f64) -> f64 {
+        let length = network
+            .centerline(segment)
+            .map_or(0.0, |line| geom::length_of(&line));
+        let from_a = network.segment(segment).is_ok_and(|s| s.a == node);
+        let distance = if from_a { cut } else { length - cut };
+        let scale = profile_length(&self.profile, segment, length) / length.max(1e-9);
+        self.profile.height(segment, distance * scale)
+    }
+
     fn junction(&mut self, network: &Network, junction: Junction, bridge: bool) {
         let heights: Vec<f64> = junction
             .arms
             .iter()
-            .map(|arm| {
-                let total = self
-                    .profile
-                    .segments
-                    .get(&arm.segment)
-                    .and_then(|p| p.last())
-                    .map_or(0.0, |p| p.distance);
-                let from_a = network
-                    .segment(arm.segment)
-                    .is_ok_and(|s| s.a == junction.node);
-                let d = if from_a { arm.cut } else { total - arm.cut };
-                self.profile.height(arm.segment, d)
-            })
+            .map(|arm| self.arm_height(network, arm.segment, junction.node, arm.cut))
             .collect();
         let height = |v: &junction::Vertex| {
             heights[v.arms.0] + (heights[v.arms.1] - heights[v.arms.0]) * v.blend
@@ -401,13 +496,6 @@ impl RoadGeometry {
             .arms
             .iter()
             .filter_map(|arm| {
-                let segment = network.segment(arm.segment).ok()?;
-                let total = self.profile.segments.get(&arm.segment)?.last()?.distance;
-                let d = if segment.a == layout.node {
-                    arm.cut
-                } else {
-                    total - arm.cut
-                };
                 let branch = layout.branches.iter().find(|b| b.segment == arm.segment)?;
                 let far = if branch.entry {
                     branch.centerline.first()
@@ -416,7 +504,10 @@ impl RoadGeometry {
                 }?;
                 Some((
                     arm.segment,
-                    (dist(*far, c), self.profile.height(arm.segment, d)),
+                    (
+                        dist(*far, c),
+                        self.arm_height(network, arm.segment, layout.node, arm.cut),
+                    ),
                 ))
             })
             .collect();
@@ -595,7 +686,7 @@ impl RoadGeometry {
         let mut next = PILLAR_SPACING * 0.5;
         let mut found: Vec<(Point, f64, f64)> = Vec::new();
         let mut skipped = false;
-        for (i, s) in run.sections.iter().enumerate() {
+        for s in &run.sections {
             if !s.bridge {
                 next = s.distance + PILLAR_SPACING * 0.5;
                 continue;
@@ -605,8 +696,16 @@ impl RoadGeometry {
             }
             next += PILLAR_SPACING;
             // Try the planned spot, then a few metres either way.
-            let spot = [0_isize, 2, -2, 4, -4].iter().find_map(|&shift| {
-                let s = run.sections.get(i.checked_add_signed(shift)?)?;
+            let spot = [0.0, 4.0, -4.0, 8.0, -8.0].iter().find_map(|shift| {
+                let at = s.distance + shift;
+                let last = run.sections.last()?.distance;
+                if at < run.sections.first()?.distance - 1.0 || at > last + 1.0 {
+                    return None;
+                }
+                let s = run
+                    .sections
+                    .iter()
+                    .min_by(|a, b| (a.distance - at).abs().total_cmp(&(b.distance - at).abs()))?;
                 let ground = terrain.height(s.point.x, s.point.z)?;
                 (s.bridge && !blocked(s.point, s.height)).then_some((
                     s.point,
@@ -653,7 +752,7 @@ pub fn build(
     options: ProfileOptions,
 ) -> Result<RoadGeometry, RoadError> {
     let mut out = RoadGeometry {
-        profile: profile::solve(network, terrain, options)?,
+        profile: profile::solve_part(network, terrain, options, Some(false), &|_, _| None)?,
         ..RoadGeometry::default()
     };
     let mut junctions = Vec::new();
@@ -693,26 +792,36 @@ pub fn build(
         }
     }
 
-    let mut runs = Vec::new();
-    for (id, segment) in network.segments() {
-        let mut c = cuts.get(&id).copied().unwrap_or_default();
-        let total = geom::length_of(&network.centerline(id)?);
-        if c.0 + c.1 > total {
-            out.warnings.push(Warning::CrowdedSegment(id));
-            let share = total / (c.0 + c.1);
-            c = (c.0 * share, c.1 * share);
-        }
-        let sections = sections(network, terrain, &out.profile, id, c)?;
-        let points: Vec<Point> = sections.iter().map(|s| s.point).collect();
-        runs.push(Run {
-            id,
-            segment,
-            bounds: geom::bounding_box(&points),
-            sections,
-        });
-    }
+    let is_path = |node: NodeId| {
+        network
+            .arms(node)
+            .iter()
+            .any(|&s| network.segment(s).is_ok_and(|s| s.kind.is_path()))
+    };
+    let (path_junctions, junctions): (Vec<_>, Vec<_>) =
+        junctions.into_iter().partition(|j| is_path(j.node));
 
-    let bridge_at = |out: &RoadGeometry, id: NodeId| -> bool {
+    let run =
+        |out: &mut RoadGeometry, terrain: &dyn Terrain, id: SegmentId| -> Result<Run, RoadError> {
+            let segment = network.segment(id)?;
+            let mut c = cuts.get(&id).copied().unwrap_or_default();
+            let total = geom::length_of(&network.centerline(id)?);
+            if c.0 + c.1 > total {
+                out.warnings.push(Warning::CrowdedSegment(id));
+                let share = total / (c.0 + c.1);
+                c = (c.0 * share, c.1 * share);
+            }
+            let sections = sections(network, terrain, &out.profile, id, c)?;
+            let points: Vec<Point> = sections.iter().map(|s| s.point).collect();
+            Ok(Run {
+                id,
+                segment,
+                bounds: geom::bounding_box(&points),
+                sections,
+            })
+        };
+
+    let bridge_at = |out: &RoadGeometry, terrain: &dyn Terrain, id: NodeId| -> bool {
         let Ok(node) = network.node(id) else {
             return false;
         };
@@ -720,18 +829,83 @@ pub fn build(
         over_water(terrain, node.position)
             || terrain
                 .height(node.position.x, node.position.z)
-                .is_none_or(|g| node.level > 0 && height - g > BRIDGE_GAP)
+                .is_none_or(|g| {
+                    (node.level > 0 && height - g > BRIDGE_GAP)
+                        || (is_path(id) && height - g > PATH_GAP)
+                })
     };
+
+    // Roads first: footpaths are then laid on the ground the roads leave.
+    let paved = network.segments().any(|(_, s)| s.kind.is_path());
+    let mut surfaces = Surfaces::default();
+    let level_of = |node: NodeId| network.node(node).map_or(0, |n| n.level);
     for j in junctions {
-        let bridge = bridge_at(&out, j.node);
+        let (level, mark) = (level_of(j.node), out.meshes.marks());
+        let bridge = bridge_at(&out, terrain, j.node);
         out.junction(network, j, bridge);
+        if paved {
+            out.meshes.tops_since(&mark, |t| surfaces.add(level, t));
+        }
     }
     for r in roundabouts {
-        let bridge = bridge_at(&out, r.node);
+        let (level, mark) = (level_of(r.node), out.meshes.marks());
+        let bridge = bridge_at(&out, terrain, r.node);
         out.roundabout(network, r, bridge);
+        if paved {
+            out.meshes.tops_since(&mark, |t| surfaces.add(level, t));
+        }
     }
-    for run in &runs {
-        out.segment(run, network.traffic());
+    let mut runs = Vec::new();
+    for (id, segment) in network.segments() {
+        if segment.kind.is_path() {
+            continue;
+        }
+        let road = run(&mut out, terrain, id)?;
+        let mark = out.meshes.marks();
+        out.segment(&road, network.traffic());
+        if paved {
+            let level = segment.level;
+            let ramp = level_of(segment.a) != level || level_of(segment.b) != level;
+            out.meshes.tops_since(&mark, |t| {
+                // The high part of a ramp is not met by paths passing below it.
+                let high = ramp
+                    && terrain.height(t[0][0], t[0][2]).is_some_and(|ground| {
+                        t[0][1] - ground - f64::from(level) * LEVEL_HEIGHT > BRIDGE_GAP
+                    });
+                if !high {
+                    surfaces.add(level, t);
+                }
+            });
+        }
+        runs.push(road);
+    }
+
+    if paved {
+        let graded = Graded::new(terrain, &out.earthworks);
+        let paths = profile::solve_part(network, &graded, options, Some(true), &|p, level| {
+            surfaces.height(p, level)
+        })?;
+        out.profile.segments.extend(paths.segments);
+        out.profile.nodes.extend(paths.nodes);
+        out.profile.issues.extend(paths.issues);
+
+        for j in path_junctions {
+            let level = level_of(j.node);
+            let mut part = out.part();
+            let bridge = bridge_at(&part, &graded, j.node);
+            part.junction(network, j, bridge);
+            out.merge_trimmed(part, &surfaces, level);
+        }
+        for (id, segment) in network.segments() {
+            if !segment.kind.is_path() {
+                continue;
+            }
+            let path = run(&mut out, &graded, id)?;
+            let mut part = out.part();
+            part.segment(&path, network.traffic());
+            out.merge_trimmed(part, &surfaces, segment.level);
+            runs.push(path);
+        }
     }
     for run in &runs {
         out.pillars(run, &runs, terrain);

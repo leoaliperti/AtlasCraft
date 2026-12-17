@@ -9,6 +9,7 @@ mod geom;
 pub mod graph;
 pub mod junction;
 pub mod mesh;
+mod paths;
 pub mod profile;
 pub mod roundabout;
 pub mod scene;

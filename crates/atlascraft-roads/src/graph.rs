@@ -47,6 +47,8 @@ pub const MAX_SNAP: f64 = 20.0;
 
 /// Spacing of the polylines used to measure and intersect centre lines.
 const CURVE_STEP: f64 = 2.0;
+/// A footpath node this close to a road centre line is attached to that road.
+const ON_LINE: f64 = 0.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeId(pub u32);
@@ -232,6 +234,14 @@ struct RawNetwork {
     max_slope: Option<f64>,
 }
 
+/// A footpath node lying `share` of the way along the centre line of `road`.
+struct Anchor {
+    node: NodeId,
+    road: SegmentId,
+    curve: [Point; 4],
+    share: f64,
+}
+
 /// The road graph of a map.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawNetwork")]
@@ -304,6 +314,8 @@ impl TryFrom<RawNetwork> for Network {
         if total > MAX_TOTAL_LENGTH || net.adjacency.values().any(|a| a.len() > MAX_ARMS) {
             return Err(RoadError::Limit("network size"));
         }
+        // Older files joined footpaths to roads at shared nodes.
+        net.separate_paths()?;
         Ok(net)
     }
 }
@@ -529,6 +541,14 @@ impl Network {
         }
     }
 
+    /// Centre line of a segment with the directions its cross-sections follow. Segments
+    /// that continue into each other share the direction at their common node.
+    pub(crate) fn path(&self, id: SegmentId) -> Result<geom::Path, RoadError> {
+        let s = self.segment(id)?;
+        let (start, end) = (self.tangent(s.a, id), geom::neg(self.tangent(s.b, id)));
+        Ok(geom::Path::new(self.centerline(id)?, start, end))
+    }
+
     /// Centre line of a segment from `a` to `b`, as a polyline.
     pub fn centerline(&self, id: SegmentId) -> Result<Vec<Point>, RoadError> {
         self.polyline(id, CURVE_STEP)
@@ -697,20 +717,203 @@ impl Network {
                 .any(|s| self.segments.get(s).is_some_and(|s| s.level == level))
     }
 
-    /// The existing node or road point the stroke should join, else a new node.
-    fn attach(&mut self, p: Point, spec: &StrokeSpec) -> Result<NodeId, RoadError> {
+    /// Whether a footpath (`path`) or a road may use this node: the two never share one.
+    /// A node without segments is still free.
+    fn takes(&self, node: NodeId, path: bool) -> bool {
+        let arms = self.arms(node);
+        arms.is_empty()
+            || arms.iter().any(|s| {
+                self.segments
+                    .get(s)
+                    .is_some_and(|s| s.kind.is_path() == path)
+            })
+    }
+
+    /// Gives the footpaths of every node shared with a road a node of their own, in place.
+    fn separate_paths(&mut self) -> Result<(), RoadError> {
+        let mixed: Vec<NodeId> = self
+            .adjacency
+            .keys()
+            .copied()
+            .filter(|&n| !self.arms(n).is_empty() && self.takes(n, true) && self.takes(n, false))
+            .collect();
+        for id in mixed {
+            let node = *self.node(id)?;
+            let own = self.new_node(Node {
+                corner: CornerStyle::Smooth,
+                sidewalk_left: Sidewalk::Off,
+                sidewalk_right: Sidewalk::Off,
+                roundabout: None,
+                ..node
+            })?;
+            for arm in self.arms(id).to_vec() {
+                if !self.segment(arm)?.kind.is_path() {
+                    continue;
+                }
+                if let Some(mut s) = self.unlink(arm) {
+                    if s.a == id {
+                        s.a = own;
+                    } else {
+                        s.b = own;
+                    }
+                    self.link(arm, s);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The point on the centre line of the nearest road whose pavement or sidewalk is within
+    /// `snap` of `p`.
+    fn road_foot(&self, p: Point, level: i8, snap: f64) -> Result<Option<Point>, RoadError> {
+        let mut best: Option<(f64, Point)> = None;
+        for (&id, s) in &self.segments {
+            if s.level != level || s.kind.is_path() {
+                continue;
+            }
+            let (from, to) = (self.sidewalk_widths(id, s.a), self.sidewalk_widths(id, s.b));
+            let half = s.kind.width() * 0.5 + from.0.max(from.1).max(to.0).max(to.1);
+            if !bounds_near(&self.curve(id)?, p, p, half + snap) {
+                continue;
+            }
+            let (gap, _, foot) = geom::project(&self.polyline(id, CURVE_STEP)?, p);
+            if gap - half <= snap && best.is_none_or(|b| gap < b.0) {
+                best = Some((gap, foot));
+            }
+        }
+        Ok(best.map(|b| b.1))
+    }
+
+    /// Footpath nodes lying on a road centre line.
+    fn anchors(&self) -> Result<Vec<Anchor>, RoadError> {
+        let mut out = Vec::new();
+        for (&node, n) in &self.nodes {
+            if !self.takes(node, true) {
+                continue;
+            }
+            for (&road, s) in &self.segments {
+                if s.level != n.level || s.kind.is_path() {
+                    continue;
+                }
+                let curve = self.curve(road)?;
+                if !bounds_near(&curve, n.position, n.position, ON_LINE) {
+                    continue;
+                }
+                let line = self.polyline(road, CURVE_STEP)?;
+                let (gap, along, _) = geom::project(&line, n.position);
+                if gap <= ON_LINE {
+                    out.push(Anchor {
+                        node,
+                        road,
+                        curve,
+                        share: along / geom::length_of(&line).max(1e-9),
+                    });
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the segments at a node still have acceptable lengths and spacing.
+    fn fits(&self, node: NodeId) -> bool {
+        let min_cos = MIN_ARM_ANGLE_DEGREES.to_radians().cos();
+        let mut dirs: Vec<(i8, Point)> = Vec::new();
+        for id in self.arms(node) {
+            let Some(s) = self.segments.get(id) else {
+                continue;
+            };
+            let other = s.other(node);
+            let (Ok(a), Ok(b)) = (self.node(node), self.node(other)) else {
+                return false;
+            };
+            let dir = self.chord(node, other);
+            if !SEGMENT_LENGTHS.contains(&dist(a.position, b.position))
+                || dirs
+                    .iter()
+                    .any(|d| d.0 == s.level && dot(d.1, dir) > min_cos)
+            {
+                return false;
+            }
+            dirs.push((s.level, dir));
+        }
+        true
+    }
+
+    /// Moves a footpath node if its segments allow it: a road edit is never refused for a path.
+    fn try_place(&mut self, id: NodeId, position: Point) {
+        let Some(n) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        let old = std::mem::replace(&mut n.position, position);
+        if !self.fits(id)
+            && let Some(n) = self.nodes.get_mut(&id)
+        {
+            n.position = old;
+        }
+    }
+
+    /// Moves footpath ends along with the road centre lines they lay on.
+    fn follow(&mut self, anchors: &[Anchor]) -> Result<(), RoadError> {
+        for anchor in anchors {
+            if !self.segments.contains_key(&anchor.road) || self.curve(anchor.road)? == anchor.curve
+            {
+                continue;
+            }
+            let line = self.polyline(anchor.road, CURVE_STEP)?;
+            let (point, _) = geom::frame_at(&line, anchor.share * geom::length_of(&line));
+            self.try_place(anchor.node, point);
+        }
+        Ok(())
+    }
+
+    /// Puts followed footpath ends exactly back on a road after its junctions changed.
+    fn settle(&mut self, anchors: &[Anchor]) -> Result<(), RoadError> {
+        for anchor in anchors {
+            let Ok(node) = self.node(anchor.node).copied() else {
+                continue;
+            };
+            let mut best: Option<(f64, Point)> = None;
+            for (&id, s) in &self.segments {
+                if s.level != node.level
+                    || s.kind.is_path()
+                    || !bounds_near(&self.curve(id)?, node.position, node.position, 1.0)
+                {
+                    continue;
+                }
+                let (gap, _, foot) = geom::project(&self.polyline(id, CURVE_STEP)?, node.position);
+                if gap <= 1.0 && best.is_none_or(|b| gap < b.0) {
+                    best = Some((gap, foot));
+                }
+            }
+            if let Some((gap, foot)) = best
+                && gap > 1e-6
+            {
+                self.try_place(anchor.node, foot);
+            }
+        }
+        Ok(())
+    }
+
+    /// The existing node or segment point of its own kind the stroke should join, else a new
+    /// node. An `end` of a footpath that reaches a road gets its node on the road's centre
+    /// line, without joining the road.
+    fn attach(&mut self, p: Point, spec: &StrokeSpec, end: bool) -> Result<NodeId, RoadError> {
+        let path = spec.kind.is_path();
         let near = self
             .nodes
             .iter()
             .map(|(&id, n)| (id, dist(n.position, p)))
-            .filter(|&(id, d)| d <= spec.snap.max(1e-6) && self.on_level(id, spec.level))
+            .filter(|&(id, d)| {
+                d <= spec.snap.max(1e-6) && self.on_level(id, spec.level) && self.takes(id, path)
+            })
             .min_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((id, _)) = near {
             return Ok(id);
         }
         let mut best: Option<(f64, SegmentId, Point)> = None;
         for (&id, s) in &self.segments {
-            if s.level != spec.level {
+            if s.level != spec.level || s.kind.is_path() != path {
                 continue;
             }
             // A curve strays from its chord by less than a third of its length.
@@ -731,8 +934,27 @@ impl Network {
             self.split_at(id, node)?;
             return Ok(node);
         }
+        let mut position = p;
+        if path
+            && end
+            && let Some(foot) = self.road_foot(p, spec.level, spec.snap)?
+        {
+            let reach = spec.snap.max(*SEGMENT_LENGTHS.start());
+            let shared = self
+                .nodes
+                .iter()
+                .map(|(&id, n)| (id, dist(n.position, foot)))
+                .filter(|&(id, d)| {
+                    d <= reach && self.on_level(id, spec.level) && self.takes(id, true)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((id, _)) = shared {
+                return Ok(id);
+            }
+            position = foot;
+        }
         self.new_node(Node {
-            position: p,
+            position,
             level: spec.level,
             elevation: Elevation::Auto,
             corner: CornerStyle::Smooth,
@@ -772,6 +994,7 @@ impl Network {
                     !ends.contains(n)
                         && bounds_near(&curve, node.position, node.position, snap)
                         && self.on_level(**n, s.level)
+                        && self.takes(**n, s.kind.is_path())
                         && !at_end(node.position)
                 })
                 .find(|(_, node)| geom::project(&line, node.position).0 <= snap * 0.5)
@@ -784,7 +1007,7 @@ impl Network {
             // A crossing with another segment, away from shared nodes.
             let mut hit = None;
             'others: for (&other, o) in &self.segments {
-                if other == id || o.level != s.level {
+                if other == id || o.level != s.level || o.kind.is_path() != s.kind.is_path() {
                     continue;
                 }
                 // Cheap rejection first: a curve strays from its chord by
@@ -925,7 +1148,7 @@ impl Network {
                 if too_close && i + 1 != points.len() {
                     continue;
                 }
-                let node = net.attach(p, spec)?;
+                let node = net.attach(p, spec, i == 0 || i + 1 == points.len())?;
                 if let Some(from) = previous
                     && let Some(id) = net.connect(Segment {
                         a: from,
@@ -967,13 +1190,24 @@ impl Network {
         check_point(position)?;
         self.node(id)?;
         self.transaction(|net| {
+            let road = net.takes(id, false);
+            let anchors = if road { net.anchors()? } else { Vec::new() };
             if let Some(n) = net.nodes.get_mut(&id) {
                 n.position = position;
             }
+            net.follow(&anchors)?;
             // Refuse before intersecting over-long segments.
             net.check_shape()?;
             let arms = net.arms(id).to_vec();
-            net.join_crossings(arms, 0.0)
+            // A footpath end dropped on a road goes to its centre line.
+            if !road && arms.len() == 1 {
+                let level = net.node(id)?.level;
+                if let Some(foot) = net.road_foot(position, level, 0.0)? {
+                    net.try_place(id, foot);
+                }
+            }
+            net.join_crossings(arms, 0.0)?;
+            net.settle(&anchors)
         })
     }
 
@@ -1033,11 +1267,14 @@ impl Network {
                 let out = unit(sub(node.position, middle));
                 let squared = geom::along(middle, out, dist(a, b) * 0.5);
                 check_point(squared)?;
+                let anchors = net.anchors()?;
                 if let Some(n) = net.nodes.get_mut(&id) {
                     n.position = squared;
                 }
+                net.follow(&anchors)?;
                 net.check_shape()?;
                 net.join_crossings(vec![s, t], 0.0)?;
+                net.settle(&anchors)?;
             }
             Ok(())
         })
@@ -1057,6 +1294,7 @@ impl Network {
                 s.kind = kind;
                 s.level = level;
             }
+            net.separate_paths()?;
             net.join_crossings(vec![id], 0.0)
         })
     }

@@ -7,8 +7,11 @@ use crate::geom;
 use crate::mesh::xz;
 use crate::stroke::Point;
 
-/// Flat margin beyond the paved edge.
+/// Width of road bed beyond the paved edge.
 const SHOULDER: f64 = 0.5;
+/// Flat margin of a grid, in cells: beyond a cell diagonal, so that no triangle or square of
+/// ground between samples can rise above the edge of the road.
+const SHOULDER_CELLS: f64 = 1.5;
 /// The ground sits this far below the road surface.
 const BED: f64 = 0.05;
 /// Farthest distance an embankment or cutting reaches.
@@ -115,7 +118,7 @@ impl Earthworks {
             if outside(0, x) || outside(2, z) {
                 continue;
             }
-            sample.add(f, p, self.cut_run, self.fill_run, None);
+            sample.add(f, p, SHOULDER, self.cut_run, self.fill_run, None);
         }
         sample.height(ground)
     }
@@ -141,10 +144,18 @@ impl Default for Sample {
 }
 
 impl Sample {
-    fn add(&mut self, f: &Footprint, p: Point, cut_run: f64, fill_run: f64, shore: Option<Shore>) {
+    fn add(
+        &mut self,
+        f: &Footprint,
+        p: Point,
+        shoulder: f64,
+        cut_run: f64,
+        fill_run: f64,
+        shore: Option<Shore>,
+    ) {
         let (distance, road) = measure(&f.triangle, p);
         let level = road - BED;
-        if distance <= SHOULDER {
+        if distance <= shoulder {
             // The nearest wins; where roads overlap, the lower one.
             if self
                 .flat
@@ -153,7 +164,7 @@ impl Sample {
                 self.flat = Some((distance, level, f.cut_only));
             }
         } else if distance < MAX_REACH {
-            let outer = distance - SHOULDER;
+            let outer = distance - shoulder;
             // Slopes steepen towards the farthest reach, so that a tall one meets the ground
             // instead of ending in a step.
             let steepen = 1.0 / (1.0 - (distance / MAX_REACH).powi(4));
@@ -211,6 +222,7 @@ impl Earthworks {
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &h| {
                 (lo.min(h), hi.max(h))
             });
+        let shoulder = SHOULDER.max(grid.spacing * SHOULDER_CELLS);
         let mut samples = vec![Sample::default(); ground.len()];
         let last = grid.side.saturating_sub(1) as f64;
         for f in &self.footprints {
@@ -227,7 +239,7 @@ impl Earthworks {
             } else {
                 (top - low) * self.fill_run
             };
-            let reach = (SHOULDER + cut.max(fill).max(0.0) + 1.0).min(MAX_REACH);
+            let reach = (shoulder + cut.max(fill).max(0.0) + 1.0).min(MAX_REACH);
             let (lo, hi) = geom::bounding_box(&f.triangle.map(xz));
             let range = |from: f64, to: f64, origin: f64| {
                 let first = ((from - reach - origin) / grid.spacing).ceil().max(0.0);
@@ -251,7 +263,7 @@ impl Earthworks {
                         && ground.get(index).is_some_and(|h| h.is_finite())
                     {
                         let shore = shores.get(index).copied().flatten();
-                        sample.add(f, p, self.cut_run, self.fill_run, shore);
+                        sample.add(f, p, shoulder, self.cut_run, self.fill_run, shore);
                     }
                 }
             }
@@ -265,7 +277,7 @@ impl Earthworks {
                 } else {
                     ground
                 },
-                bed: sample.flat.is_some(),
+                bed: sample.flat.is_some_and(|(d, ..)| d <= SHOULDER),
             })
             .collect()
     }

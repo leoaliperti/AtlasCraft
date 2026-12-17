@@ -50,7 +50,42 @@ fn normal(t: &[[f64; 3]; 3]) -> [f64; 3] {
     ]
 }
 
+impl Mesh {
+    /// The triangles from the `first` position on.
+    fn triangles_from(&self, first: usize) -> impl Iterator<Item = [[f64; 3]; 3]> {
+        self.positions
+            .get(first..)
+            .unwrap_or_default()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .copied()
+    }
+
+    /// The triangles of a mesh built here: three positions of their own each.
+    pub(crate) fn triangles(&self) -> impl Iterator<Item = [[f64; 3]; 3]> {
+        self.triangles_from(0)
+    }
+}
+
+/// How many positions the road tops had at some moment.
+pub(crate) type Marks = [(Material, usize); 3];
+
 impl Meshes {
+    pub(crate) fn marks(&self) -> Marks {
+        [Material::Asphalt, Material::Sidewalk, Material::Island]
+            .map(|m| (m, self.0.get(&m).map_or(0, |mesh| mesh.positions.len())))
+    }
+
+    /// Visits the asphalt, sidewalk and island triangles added after `marks`.
+    pub(crate) fn tops_since(&self, marks: &Marks, mut visit: impl FnMut([[f64; 3]; 3])) {
+        for &(material, first) in marks {
+            if let Some(mesh) = self.0.get(&material) {
+                mesh.triangles_from(first).for_each(&mut visit);
+            }
+        }
+    }
+
     /// Adds a triangle facing towards `facing`; slivers are dropped.
     fn triangle(&mut self, material: Material, mut t: [[f64; 3]; 3], facing: [f64; 3]) {
         let n = normal(&t);

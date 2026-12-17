@@ -133,6 +133,49 @@ pub(crate) fn frame_at(poly: &[Point], s: f64) -> (Point, Point) {
     (poly.first().copied().unwrap_or(pt(0.0, 0.0)), pt(1.0, 0.0))
 }
 
+/// A centre line whose travel direction turns continuously along it.
+pub(crate) struct Path {
+    line: Vec<Point>,
+    dirs: Vec<Point>,
+}
+
+impl Path {
+    /// `start` and `end` are the exact travel directions at the two ends.
+    pub(crate) fn new(line: Vec<Point>, start: Point, end: Point) -> Self {
+        let mut dirs = vertex_directions(&line);
+        if let Some(first) = dirs.first_mut() {
+            *first = start;
+        }
+        if let Some(last) = dirs.last_mut() {
+            *last = end;
+        }
+        Self { line, dirs }
+    }
+
+    pub(crate) fn length(&self) -> f64 {
+        length_of(&self.line)
+    }
+
+    /// Point and unit travel direction at arc length `s` (clamped).
+    pub(crate) fn frame_at(&self, s: f64) -> (Point, Point) {
+        let mut run = 0.0;
+        let count = self.line.len().saturating_sub(1);
+        for (i, (w, d)) in self.line.windows(2).zip(self.dirs.windows(2)).enumerate() {
+            let l = dist(w[0], w[1]);
+            if s <= run + l || i + 1 == count {
+                let t = if l > 0.0 {
+                    ((s - run) / l).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                return (lerp(w[0], w[1], t), unit(lerp(d[0], d[1], t)));
+            }
+            run += l;
+        }
+        frame_at(&self.line, s)
+    }
+}
+
 /// Unit direction at every vertex of a polyline.
 pub(crate) fn vertex_directions(poly: &[Point]) -> Vec<Point> {
     (0..poly.len())

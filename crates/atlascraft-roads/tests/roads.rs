@@ -1,6 +1,7 @@
 //! Behaviour of the road graph and the geometry built from it.
 
 use atlascraft_roads::Terrain;
+use atlascraft_roads::conform::Grid;
 use atlascraft_roads::graph::{
     CornerStyle, Elevation, Network, NodeId, NodeProperties, RoadError, Roundabout, SegmentKind,
     Sidewalk, StrokeSpec, TrafficSide,
@@ -9,7 +10,7 @@ use atlascraft_roads::junction;
 use atlascraft_roads::mesh::Material;
 use atlascraft_roads::profile::{ProfileIssue, ProfileOptions, solve};
 use atlascraft_roads::roundabout::{self, min_radius};
-use atlascraft_roads::scene::build;
+use atlascraft_roads::scene::{RoadGeometry, build};
 use atlascraft_roads::stroke::Point;
 
 type TestResult = Result<(), RoadError>;
@@ -364,5 +365,182 @@ fn elevated_road_gets_a_deck_and_pillars_clear_of_the_road_below() -> TestResult
     assert_eq!(out.earthworks.apply(40.0, 0.0, 0.3), 0.3);
     assert!(out.earthworks.apply(0.0, 30.0, 2.0) < 0.1);
     assert_eq!(out.earthworks.apply(300.0, 300.0, 7.0), 7.0);
+    Ok(())
+}
+
+/// Asphalt corners of the built mesh.
+fn asphalt(out: &RoadGeometry) -> Vec<[f64; 3]> {
+    let mesh = out.meshes.0.get(&Material::Asphalt);
+    mesh.map_or_else(Vec::new, |m| m.positions.clone())
+}
+
+#[test]
+fn segments_meeting_on_a_bend_share_their_edge_points() -> TestResult {
+    let mut net = Network::default();
+    net.add_stroke(&[pt(-40.0, 0.0), pt(0.0, 0.0)], &road(1, 1))?;
+    net.add_stroke(&[pt(0.0, 0.0), pt(30.0, 30.0)], &road(1, 1))?;
+    let node = node_near(&net, pt(0.0, 0.0)).ok_or(RoadError::UnknownNode)?;
+    assert_eq!(net.arms(node).len(), 2);
+    let out = build(&net, &flat, ProfileOptions::default())?;
+    let half = SegmentKind::Road {
+        forward: 1,
+        backward: 1,
+    }
+    .width()
+        * 0.5;
+    let mut corners: Vec<[f64; 3]> = Vec::new();
+    for p in asphalt(&out) {
+        if (p[0].hypot(p[2]) - half).abs() < 1e-3
+            && !corners
+                .iter()
+                .any(|q| (p[0] - q[0]).hypot(p[2] - q[2]) < 1e-6)
+        {
+            corners.push(p);
+        }
+    }
+    // One point on each side: both segments end on the same cross-section.
+    assert_eq!(corners.len(), 2, "{corners:?}");
+    Ok(())
+}
+
+#[test]
+fn ground_between_samples_never_covers_the_road_edge() -> TestResult {
+    let slope = |x: f64, z: f64| 0.4 * z + 0.5 * (x / 3.0).sin();
+    let terrain = |x: f64, z: f64| Some(slope(x, z));
+    let mut net = Network::default();
+    net.add_stroke(&[pt(20.0, 30.0), pt(60.0, 47.0)], &road(1, 1))?;
+    let out = build(&net, &terrain, ProfileOptions::default())?;
+    let grid = Grid {
+        origin: pt(0.0, 0.0),
+        spacing: 2.0,
+        side: 48,
+    };
+    let at = |ix: usize, iz: usize| (ix as f64 * grid.spacing, iz as f64 * grid.spacing);
+    let ground: Vec<f64> = (0..grid.side * grid.side)
+        .map(|i| {
+            let (x, z) = at(i % grid.side, i / grid.side);
+            slope(x, z)
+        })
+        .collect();
+    let graded = out.earthworks.grade(grid, &ground, &[]);
+    let height = |ix: usize, iz: usize| graded[iz * grid.side + ix].height;
+    let edge = asphalt(&out);
+    assert!(!edge.is_empty());
+    for p in edge {
+        let (fx, fz) = (p[0] / grid.spacing, p[2] / grid.spacing);
+        let (ix, iz) = (fx as usize, fz as usize);
+        let (tx, tz) = (fx.fract(), fz.fract());
+        let near = height(ix, iz) * (1.0 - tx) + height(ix + 1, iz) * tx;
+        let far = height(ix, iz + 1) * (1.0 - tx) + height(ix + 1, iz + 1) * tx;
+        let ground = near * (1.0 - tz) + far * tz;
+        assert!(ground <= p[1] + 1e-9, "ground {ground} covers {p:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_path_ends_at_the_road_edge_without_a_junction_even_on_earthworks() -> TestResult {
+    let mut net = Network::default();
+    let along: Vec<Point> = (-4..=4).map(|i| pt(f64::from(i) * 15.0, 0.0)).collect();
+    net.add_stroke(&along, &road(1, 1))?;
+    let roads: Vec<_> = net.segments().map(|(id, s)| (id, *s)).collect();
+    let path = StrokeSpec::new(SegmentKind::Path { width: 1.5 });
+    // Drawn only as far as the pavement: the road edge is at z = 3.25.
+    net.add_stroke(&[pt(0.0, 50.0), pt(0.0, 4.0)], &path)?;
+    let after: Vec<_> = net
+        .segments()
+        .filter(|(_, s)| !s.kind.is_path())
+        .map(|(id, s)| (id, *s))
+        .collect();
+    assert_eq!(after, roads);
+
+    // Flat ground, then the road on an embankment and in a cutting, set on the road's own nodes: the path keeps one of its own on top of the middle one.
+    let ends: Vec<NodeId> = net
+        .nodes()
+        .filter(|(id, n)| {
+            n.position.z == 0.0
+                && net
+                    .arms(*id)
+                    .iter()
+                    .all(|&s| net.segment(s).is_ok_and(|s| !s.kind.is_path()))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    for height in [0.0, 3.0, -3.0] {
+        for &end in &ends {
+            let mut p = properties(&net, end)?;
+            p.elevation = Elevation::Fixed(height);
+            net.set_node(end, p)?;
+        }
+        let built = build(&net, &flat, ProfileOptions::default())?;
+        assert!(built.junctions.is_empty());
+        let surface = built
+            .meshes
+            .0
+            .get(&Material::Footpath)
+            .ok_or(RoadError::Invalid("no path"))?;
+        let nearest = surface
+            .positions
+            .iter()
+            .map(|p| p[2])
+            .fold(f64::INFINITY, f64::min);
+        assert!((nearest - 3.25).abs() < 0.05, "path ends at z = {nearest}");
+        // The road sags a little between its fixed nodes: compare with its edge as built.
+        let asphalt = built.meshes.0.get(&Material::Asphalt);
+        for p in surface.positions.iter().filter(|p| p[2] < 3.3) {
+            // Height of the road edge at the same x, between its two nearest points there.
+            let mut near: Vec<&[f64; 3]> = asphalt
+                .into_iter()
+                .flat_map(|m| &m.positions)
+                .filter(|a| (a[2] - 3.25).abs() < 0.01)
+                .collect();
+            near.sort_by(|a, b| (a[0] - p[0]).abs().total_cmp(&(b[0] - p[0]).abs()));
+            let first = *near.first().ok_or(RoadError::Invalid("no road"))?;
+            let second = *near
+                .iter()
+                .find(|a| (a[0] - p[0]) * (first[0] - p[0]) < 0.0)
+                .unwrap_or(&first);
+            let t = (p[0] - first[0]) / (second[0] - first[0]);
+            let t = if t.is_finite() { t } else { 0.0 };
+            let edge = first[1] + (second[1] - first[1]) * t;
+            assert!((p[1] - edge).abs() < 0.03, "step of {} m", p[1] - edge);
+        }
+        // It lies on the earthworks instead of being carried over them.
+        assert!(!built.meshes.0.contains_key(&Material::Concrete));
+    }
+
+    // Moving the road takes the path end along.
+    let under = ends
+        .iter()
+        .copied()
+        .find(|&id| net.node(id).is_ok_and(|n| n.position.x == 0.0))
+        .ok_or(RoadError::UnknownNode)?;
+    net.move_node(under, pt(0.0, -10.0))?;
+    let followed = net
+        .nodes()
+        .filter(|(_, n)| (n.position.z + 10.0).abs() < 0.1 && n.position.x.abs() < 0.1)
+        .count();
+    assert_eq!(followed, 2);
+    Ok(())
+}
+
+#[test]
+fn an_older_file_joining_a_path_to_a_road_loads_with_the_two_apart() -> TestResult {
+    let mut net = Network::default();
+    net.add_stroke(&[pt(-50.0, 0.0), pt(50.0, 0.0)], &road(1, 1))?;
+    net.add_stroke(&[pt(0.0, 50.0), pt(0.0, 0.0)], &road(1, 1))?;
+    // The same T as older versions saved it for a footpath: its stem shares the road's node.
+    let lanes = r#"{"Road":{"forward":1,"backward":1}}"#;
+    let json = net.to_json()?;
+    let stem = json.rfind(lanes).ok_or(RoadError::Invalid("fixture"))?;
+    let mut old = json.clone();
+    old.replace_range(stem..stem + lanes.len(), r#"{"Path":{"width":1.5}}"#);
+    let loaded = Network::from_json(&old)?;
+    assert_eq!(loaded.nodes().count(), net.nodes().count() + 1);
+    assert!(
+        build(&loaded, &flat, ProfileOptions::default())?
+            .junctions
+            .is_empty()
+    );
     Ok(())
 }

@@ -20,6 +20,8 @@ pub const LEVEL_HEIGHT: f64 = 5.5;
 /// Grade of the ramp from a node to a segment on another level.
 const RAMP_GRADE: f64 = 0.08;
 const SAMPLE_STEP: f64 = 4.0;
+/// Footpaths follow the graded ground, which bends sharply at road slopes.
+const PATH_SAMPLE_STEP: f64 = 2.0;
 /// Length over which bumps are evened out.
 const SMOOTHING_LENGTH: f64 = 12.0;
 const SMOOTHING_PASSES: usize = 600;
@@ -153,7 +155,7 @@ fn bounds(edges: &Edges, vertices: &[Vertex], slope: f64) -> (Vec<f64>, Vec<f64>
 }
 
 /// Screened smoothing of the targets (Gauss-Seidel), fixed heights held.
-fn smooth(edges: &Edges, vertices: &[Vertex]) -> Vec<f64> {
+fn smooth(edges: &Edges, vertices: &[Vertex], step: f64) -> Vec<f64> {
     let target = |v: &Vertex| v.ground.map(|g| g + v.offset);
     // Vertices without ground start at the average and are interpolated.
     let known: Vec<f64> = vertices.iter().filter_map(target).collect();
@@ -182,7 +184,7 @@ fn smooth(edges: &Edges, vertices: &[Vertex]) -> Vec<f64> {
                 weight += w;
             }
             if let Some(t) = target(v) {
-                let w = SAMPLE_STEP / (SMOOTHING_LENGTH * SMOOTHING_LENGTH);
+                let w = step / (SMOOTHING_LENGTH * SMOOTHING_LENGTH);
                 sum += t * w;
                 weight += w;
             }
@@ -273,7 +275,19 @@ struct Sampled {
     segments: BTreeMap<SegmentId, Vec<(usize, f64)>>,
 }
 
-fn sample(network: &Network, terrain: &dyn Terrain) -> Result<Sampled, RoadError> {
+/// Height a road surface imposes on a footpath at a point of a level.
+type Pin<'a> = &'a dyn Fn(Point, i8) -> Option<f64>;
+
+fn sample(
+    network: &Network,
+    terrain: &dyn Terrain,
+    only: Option<bool>,
+) -> Result<Sampled, RoadError> {
+    let wanted = |id: SegmentId| {
+        network
+            .segment(id)
+            .is_ok_and(|s| only.is_none_or(|path| s.kind.is_path() == path))
+    };
     let ground = |p: Point| terrain.height(p.x, p.z).filter(|h| h.is_finite());
     let clear = |p: Point| {
         let ground = ground(p)?;
@@ -287,6 +301,9 @@ fn sample(network: &Network, terrain: &dyn Terrain) -> Result<Sampled, RoadError
         segments: BTreeMap::new(),
     };
     for (id, node) in network.nodes() {
+        if !network.arms(id).iter().any(|&s| wanted(s)) {
+            continue;
+        }
         let paths_only = node.level == 0
             && network
                 .arms(id)
@@ -307,7 +324,15 @@ fn sample(network: &Network, terrain: &dyn Terrain) -> Result<Sampled, RoadError
         out.edges.push(Vec::new());
     }
     for (id, segment) in network.segments() {
-        let line = network.polyline(id, SAMPLE_STEP)?;
+        if !wanted(id) {
+            continue;
+        }
+        let step = if segment.kind.is_path() {
+            PATH_SAMPLE_STEP
+        } else {
+            SAMPLE_STEP
+        };
+        let line = network.polyline(id, step)?;
         let total = geom::length_of(&line);
         let (a, b) = (network.node(segment.a)?, network.node(segment.b)?);
         let (Some(&first), Some(&last)) = (
@@ -372,6 +397,18 @@ pub fn solve(
     terrain: &dyn Terrain,
     options: ProfileOptions,
 ) -> Result<Profile, RoadError> {
+    solve_part(network, terrain, options, None, &|_, _| None)
+}
+
+/// [`solve`] for only the footpaths (`Some(true)`) or only the roads (`Some(false)`), holding
+/// the heights `pin` gives to footpaths.
+pub(crate) fn solve_part(
+    network: &Network,
+    terrain: &dyn Terrain,
+    options: ProfileOptions,
+    only: Option<bool>,
+    pin: Pin,
+) -> Result<Profile, RoadError> {
     if options
         .max_slope
         .is_some_and(|s| !(0.001..=1.0).contains(&s))
@@ -379,12 +416,29 @@ pub fn solve(
         return Err(RoadError::Invalid("maximum slope"));
     }
     let Sampled {
-        vertices,
+        mut vertices,
         edges,
         node_vertex,
         segments,
-    } = sample(network, terrain)?;
-    let mut height = smooth(&edges, &vertices);
+    } = sample(network, terrain, only)?;
+    let mut pinned = vec![false; vertices.len()];
+    if only == Some(true) {
+        for (v, pinned) in vertices.iter_mut().zip(&mut pinned) {
+            let level = (v.offset / LEVEL_HEIGHT).round();
+            if (v.offset - level * LEVEL_HEIGHT).abs() < 0.5
+                && let Some(height) = pin(v.point, level as i8)
+            {
+                v.fixed = Some(height);
+                *pinned = true;
+            }
+        }
+    }
+    let step = if only == Some(true) {
+        PATH_SAMPLE_STEP
+    } else {
+        SAMPLE_STEP
+    };
+    let mut height = smooth(&edges, &vertices, step);
     if let Some(limit) = options.max_slope {
         limit_slope(&edges, &vertices, &mut height, limit);
     } else {
@@ -429,7 +483,9 @@ pub fn solve(
         if segment.kind.is_path() && segment.level == 0 {
             let fill = chain
                 .iter()
-                .filter(|&&(i, _)| vertices[i].offset == 0.0 && height[i] > above_water[i])
+                .filter(|&&(i, _)| {
+                    !pinned[i] && vertices[i].offset == 0.0 && height[i] > above_water[i]
+                })
                 .filter_map(|&(i, _)| Some(height[i] - vertices[i].ground?))
                 .fold(0.0, f64::max);
             if fill > FILL_SLACK {

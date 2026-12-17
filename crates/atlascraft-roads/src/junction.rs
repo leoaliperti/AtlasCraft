@@ -140,8 +140,17 @@ pub fn layout(network: &Network, node: NodeId) -> Result<Option<Junction>, RoadE
     let frames: Vec<(Point, Point)> = sides
         .iter()
         .zip(&arms)
-        .map(|(side, arm)| geom::frame_at(&side.line, arm.cut))
-        .collect();
+        .map(|(side, arm)| {
+            // The same cross-section the segment ends on.
+            let path = network.path(side.segment)?;
+            if network.segment(side.segment)?.a == node {
+                Ok(path.frame_at(arm.cut))
+            } else {
+                let (point, dir) = path.frame_at(path.length() - arm.cut);
+                Ok((point, geom::neg(dir)))
+            }
+        })
+        .collect::<Result<_, RoadError>>()?;
     let edge = |i: usize, offset: f64| along(frames[i].0, perp(frames[i].1), offset);
 
     let mut polygon = Vec::new();
