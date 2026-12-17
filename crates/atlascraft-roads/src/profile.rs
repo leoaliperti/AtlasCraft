@@ -4,6 +4,8 @@
 //! continuous. Targets are the terrain (plus the level offset), smoothed with
 //! fixed elevations held. A slope limit is then applied as the average of the
 //! pure-cut and pure-fill profiles that respect it, which balances earthworks.
+//! Road junctions are level as far as their arms are cut, and close junctions share
+//! one height, so that the junction surface is flat.
 //! Footpaths never fill: at ground level they stay at or below the terrain.
 
 use std::cmp::Reverse;
@@ -12,6 +14,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 use crate::Terrain;
 use crate::geom::{self, dist};
 use crate::graph::{Elevation, Network, NodeId, RoadError, SegmentId};
+use crate::junction;
 use crate::stroke::Point;
 
 /// Vertical distance between two levels, in metres.
@@ -25,6 +28,8 @@ const PATH_SAMPLE_STEP: f64 = 2.0;
 /// Length over which bumps are evened out.
 const SMOOTHING_LENGTH: f64 = 12.0;
 const SMOOTHING_PASSES: usize = 600;
+/// A road between two junctions with less than this outside their level zones joins them.
+const SHORT_LINK: f64 = 8.0;
 /// Tolerance on reported grades and path fill.
 const GRADE_SLACK: f64 = 1e-4;
 const FILL_SLACK: f64 = 0.02;
@@ -272,7 +277,88 @@ struct Sampled {
     edges: Edges,
     node_vertex: BTreeMap<NodeId, usize>,
     /// Vertex and arc length, from `a` to `b`.
-    segments: BTreeMap<SegmentId, Vec<(usize, f64)>>,
+    segments: BTreeMap<SegmentId, Vec<Station>>,
+}
+
+/// A sample along a segment. Several may share the vertex of a level junction.
+struct Station {
+    vertex: usize,
+    /// Arc length from node `a`.
+    distance: f64,
+    point: Point,
+    ground: Option<f64>,
+}
+
+/// What has to stay level around road junctions.
+#[derive(Default)]
+struct Level {
+    /// Cut length of the arms at their junction node.
+    cuts: BTreeMap<(NodeId, SegmentId), f64>,
+    /// Junction nodes joined to another one, mapped to the node whose height they share.
+    joined: BTreeMap<NodeId, NodeId>,
+}
+
+impl Level {
+    fn root(&self, node: NodeId) -> NodeId {
+        self.joined.get(&node).copied().unwrap_or(node)
+    }
+
+    fn find(network: &Network, wanted: impl Fn(SegmentId) -> bool) -> Result<Self, RoadError> {
+        let road =
+            |id: SegmentId| wanted(id) && network.segment(id).is_ok_and(|s| !s.kind.is_path());
+        let mut level = Self::default();
+        for (id, node) in network.nodes() {
+            let arms = network.arms(id);
+            if node.roundabout.is_none()
+                && arms.len() > 2
+                && arms.iter().any(|&s| road(s))
+                && let Some(junction) = junction::layout(network, id)?
+            {
+                for arm in junction.arms {
+                    level.cuts.insert((id, arm.segment), arm.cut);
+                }
+            }
+        }
+        // Fixed height of every group of joined nodes: two different ones stay apart.
+        let mut fixed: BTreeMap<NodeId, f64> = network
+            .nodes()
+            .filter_map(|(id, n)| match n.elevation {
+                Elevation::Auto => None,
+                Elevation::Fixed(h) => Some((id, h)),
+            })
+            .collect();
+        for (id, segment) in network.segments() {
+            let (Some(&a), Some(&b)) = (
+                level.cuts.get(&(segment.a, id)),
+                level.cuts.get(&(segment.b, id)),
+            ) else {
+                continue;
+            };
+            let (from, to) = (level.root(segment.a), level.root(segment.b));
+            if !road(id)
+                || from == to
+                || network.node(segment.a)?.level != segment.level
+                || network.node(segment.b)?.level != segment.level
+                || geom::length_of(&network.centerline(id)?) > a + b + SHORT_LINK
+            {
+                continue;
+            }
+            match (fixed.get(&from).copied(), fixed.get(&to).copied()) {
+                (Some(x), Some(y)) if (x - y).abs() > 1e-6 => continue,
+                (_, Some(y)) => {
+                    fixed.insert(from, y);
+                }
+                _ => {}
+            }
+            for root in level.joined.values_mut() {
+                if *root == to {
+                    *root = from;
+                }
+            }
+            level.joined.insert(to, from);
+        }
+        Ok(level)
+    }
 }
 
 /// Height a road surface imposes on a footpath at a point of a level.
@@ -282,6 +368,7 @@ fn sample(
     network: &Network,
     terrain: &dyn Terrain,
     only: Option<bool>,
+    level_junctions: bool,
 ) -> Result<Sampled, RoadError> {
     let wanted = |id: SegmentId| {
         network
@@ -300,8 +387,32 @@ fn sample(
         node_vertex: BTreeMap::new(),
         segments: BTreeMap::new(),
     };
-    for (id, node) in network.nodes() {
+    let level = if level_junctions {
+        Level::find(network, wanted)?
+    } else {
+        Level::default()
+    };
+    // Nodes whose height others share come first.
+    let mut nodes: Vec<_> = network.nodes().collect();
+    nodes.sort_by_key(|&(id, _)| level.root(id) != id);
+    for (id, node) in nodes {
         if !network.arms(id).iter().any(|&s| wanted(s)) {
+            continue;
+        }
+        let fixed = match node.elevation {
+            Elevation::Auto => None,
+            Elevation::Fixed(h) => Some(h),
+        };
+        if level.root(id) != id
+            && let Some(&shared) = out.node_vertex.get(&level.root(id))
+        {
+            out.node_vertex.insert(id, shared);
+            let vertex = &mut out.vertices[shared];
+            vertex.fixed = vertex.fixed.or(fixed);
+            vertex.clear = match (vertex.clear, clear(node.position)) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            };
             continue;
         }
         let paths_only = node.level == 0
@@ -314,10 +425,7 @@ fn sample(
             point: node.position,
             ground: ground(node.position),
             offset: f64::from(node.level) * LEVEL_HEIGHT,
-            fixed: match node.elevation {
-                Elevation::Auto => None,
-                Elevation::Fixed(h) => Some(h),
-            },
+            fixed,
             clear: clear(node.position),
             cut_only: paths_only,
         });
@@ -345,20 +453,51 @@ fn sample(
             (f64::from((from - segment.level).abs()) * LEVEL_HEIGHT / RAMP_GRADE).min(total * 0.5)
         };
         let (ramp_a, ramp_b) = (ramp(a.level), ramp(b.level));
-        let level = f64::from(segment.level);
-        let mut chain = vec![(first, 0.0)];
+        // Level zones of the junctions at both ends. A short link that could not join them
+        // keeps its whole length for the difference in height.
+        let cut = |node: NodeId, own: i8| {
+            let cut = level.cuts.get(&(node, id)).copied();
+            cut.filter(|_| own == segment.level).unwrap_or(0.0)
+        };
+        let (mut level_a, mut level_b) = (cut(segment.a, a.level), cut(segment.b, b.level));
+        if first != last
+            && level_a > 0.0
+            && level_b > 0.0
+            && total <= level_a + level_b + SHORT_LINK
+        {
+            (level_a, level_b) = (0.0, 0.0);
+        }
+        // Two nodes joined by a short link: nothing between them leaves their height.
+        let joined = first == last && total <= level_a + level_b + SHORT_LINK && level_a > 0.0;
+        let height_level = f64::from(segment.level);
+        let mut chain = vec![Station {
+            vertex: first,
+            distance: 0.0,
+            point: line[0],
+            ground: ground(line[0]),
+        }];
         let mut run = 0.0;
         for i in 1..line.len() {
+            let before = run;
             run += dist(line[i - 1], line[i]);
+            // The zone reaches the first sample at or beyond the cut, so the cut is level.
+            let after = line
+                .get(i + 1)
+                .map_or(run, |&next| run + dist(line[i], next));
             let vertex = if i + 1 == line.len() {
+                last
+            } else if joined || before < level_a {
+                first
+            } else if total - after < level_b {
                 last
             } else {
                 let offset = if run < ramp_a {
-                    f64::from(a.level) + (level - f64::from(a.level)) * run / ramp_a
+                    f64::from(a.level) + (height_level - f64::from(a.level)) * run / ramp_a
                 } else if total - run < ramp_b {
-                    f64::from(b.level) + (level - f64::from(b.level)) * (total - run) / ramp_b
+                    f64::from(b.level)
+                        + (height_level - f64::from(b.level)) * (total - run) / ramp_b
                 } else {
-                    level
+                    height_level
                 } * LEVEL_HEIGHT;
                 out.vertices.push(Vertex {
                     point: line[i],
@@ -371,7 +510,12 @@ fn sample(
                 out.edges.push(Vec::new());
                 out.vertices.len() - 1
             };
-            chain.push((vertex, run));
+            chain.push(Station {
+                vertex,
+                distance: run,
+                point: line[i],
+                ground: ground(line[i]),
+            });
         }
         // A roundabout is level: distance inside its ring does not count.
         let flat = |node: &crate::graph::Node| {
@@ -381,7 +525,11 @@ fn sample(
         };
         let (flat_a, flat_b) = (flat(a), total - flat(b));
         for pair in chain.windows(2) {
-            let ((i, from), (j, to)) = (pair[0], pair[1]);
+            let (i, from) = (pair[0].vertex, pair[0].distance);
+            let (j, to) = (pair[1].vertex, pair[1].distance);
+            if i == j {
+                continue;
+            }
             let counted = (to.min(flat_b) - from.max(flat_a)).max(0.0);
             out.edges[i].push((j, counted));
             out.edges[j].push((i, counted));
@@ -420,7 +568,19 @@ pub(crate) fn solve_part(
         edges,
         node_vertex,
         segments,
-    } = sample(network, terrain, only)?;
+    } = {
+        let flat = sample(network, terrain, only, only != Some(true))?;
+        // Fixed heights come first: give up the level junctions if they need that length.
+        let fits = |limit| {
+            let (low, high) = bounds(&flat.edges, &flat.vertices, limit);
+            low.iter().zip(&high).all(|(l, h)| *l <= h + 1e-6)
+        };
+        if only != Some(true) && !options.max_slope.is_none_or(fits) {
+            sample(network, terrain, only, false)?
+        } else {
+            flat
+        }
+    };
     let mut pinned = vec![false; vertices.len()];
     if only == Some(true) {
         for (v, pinned) in vertices.iter_mut().zip(&mut pinned) {
@@ -470,7 +630,10 @@ pub(crate) fn solve_part(
         if let Some(limit) = options.max_slope {
             let grade = chain
                 .windows(2)
-                .map(|w| (height[w[1].0] - height[w[0].0]).abs() / (w[1].1 - w[0].1).max(0.1))
+                .map(|w| {
+                    let rise = height[w[1].vertex] - height[w[0].vertex];
+                    rise.abs() / (w[1].distance - w[0].distance).max(0.1)
+                })
                 .fold(0.0, f64::max);
             if grade > limit + GRADE_SLACK {
                 profile.issues.push(ProfileIssue::TooSteep {
@@ -483,10 +646,10 @@ pub(crate) fn solve_part(
         if segment.kind.is_path() && segment.level == 0 {
             let fill = chain
                 .iter()
-                .filter(|&&(i, _)| {
+                .filter(|&&Station { vertex: i, .. }| {
                     !pinned[i] && vertices[i].offset == 0.0 && height[i] > above_water[i]
                 })
-                .filter_map(|&(i, _)| Some(height[i] - vertices[i].ground?))
+                .filter_map(|s| Some(height[s.vertex] - s.ground?))
                 .fold(0.0, f64::max);
             if fill > FILL_SLACK {
                 profile
@@ -496,11 +659,11 @@ pub(crate) fn solve_part(
         }
         let points = chain
             .into_iter()
-            .map(|(i, distance)| ProfilePoint {
-                distance,
-                point: vertices[i].point,
-                height: height[i],
-                ground: vertices[i].ground,
+            .map(|s| ProfilePoint {
+                distance: s.distance,
+                point: s.point,
+                height: height[s.vertex],
+                ground: s.ground,
             })
             .collect();
         profile.segments.insert(id, points);

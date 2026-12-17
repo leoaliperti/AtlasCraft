@@ -605,3 +605,104 @@ fn a_path_over_an_embankment_does_not_dig_it_away() -> TestResult {
     }
     Ok(())
 }
+
+/// Whether `p` lies on the triangle seen from above.
+fn covers(t: &[[f64; 3]], p: Point) -> bool {
+    let side =
+        |a: [f64; 3], b: [f64; 3]| (b[0] - a[0]) * (p.z - a[2]) - (b[2] - a[2]) * (p.x - a[0]);
+    let sides = [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])];
+    sides.iter().all(|&s| s >= -1e-6) || sides.iter().all(|&s| s <= 1e-6)
+}
+
+fn triangles(out: &RoadGeometry, material: Material) -> Vec<[[f64; 3]; 3]> {
+    let mesh = out.meshes.0.get(&material);
+    mesh.map_or_else(Vec::new, |m| {
+        let (triangles, _) = m.indices.as_chunks::<3>();
+        let corner = |i: &u32| m.positions[*i as usize];
+        triangles.iter().map(|t| t.each_ref().map(corner)).collect()
+    })
+}
+
+#[test]
+fn hilly_junctions_are_level_whole_and_above_the_ground() -> TestResult {
+    let hills = |x: f64, z: f64| 6.0 * (x / 17.0).sin() + 5.0 * (z / 13.0).cos() + 0.15 * x;
+    let terrain = |x: f64, z: f64| Some(hills(x, z));
+    let mut net = Network::default();
+    net.add_stroke(&[pt(20.0, 70.0), pt(140.0, 70.0)], &road(1, 1))?;
+    // Two junctions a few metres apart, and a third on its own.
+    net.add_stroke(&[pt(70.0, 20.0), pt(70.0, 70.0)], &road(1, 1))?;
+    net.add_stroke(&[pt(84.0, 70.0), pt(90.0, 125.0)], &road(1, 1))?;
+    net.add_stroke(&[pt(120.0, 20.0), pt(120.0, 120.0)], &road(2, 2))?;
+    let path = StrokeSpec::new(SegmentKind::Path { width: 1.5 });
+    net.add_stroke(&[pt(40.0, 125.0), pt(55.0, 95.0), pt(50.0, 72.0)], &path)?;
+    net.add_stroke(&[pt(95.0, 30.0), pt(105.0, 100.0)], &path)?;
+
+    for max_slope in [None, Some(0.12)] {
+        let out = build(&net, &terrain, ProfileOptions { max_slope })?;
+        assert!(out.junctions.len() >= 3);
+        let asphalt = triangles(&out, Material::Asphalt);
+        for junction in &out.junctions {
+            let outline: Vec<Point> = junction.polygon.iter().map(|v| v.point).collect();
+            let height = out.profile.nodes[&junction.node];
+            for (i, &p) in outline.iter().enumerate() {
+                let next = outline[(i + 1) % outline.len()];
+                // Level, and paved from the middle to every side.
+                for step in 0..=8 {
+                    let edge = f64::from(step) / 8.0;
+                    let rim = pt(p.x + (next.x - p.x) * edge, p.z + (next.z - p.z) * edge);
+                    for share in [0.1, 0.4, 0.7, 0.98] {
+                        let c = junction.center;
+                        let q = pt(c.x + (rim.x - c.x) * share, c.z + (rim.z - c.z) * share);
+                        let on: Vec<_> = asphalt.iter().filter(|t| covers(*t, q)).collect();
+                        assert!(!on.is_empty(), "hole at {q:?}");
+                        assert!(
+                            on.iter()
+                                .flat_map(|t| t.iter())
+                                .all(|v| (v[1] - height).abs() < 0.05),
+                            "junction not level at {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let surfaces: Vec<_> = asphalt
+            .iter()
+            .copied()
+            .chain(triangles(&out, Material::Footpath))
+            .collect();
+        for spacing in [1.0, 2.0] {
+            let side = (170.0 / spacing) as usize;
+            let grid = Grid {
+                origin: pt(0.0, 0.0),
+                spacing,
+                side,
+            };
+            let ground: Vec<f64> = (0..side * side)
+                .map(|i| hills((i % side) as f64 * spacing, (i / side) as f64 * spacing))
+                .collect();
+            let graded = out.earthworks.grade(grid, &ground, &[]);
+            let h = |x: usize, z: usize| graded[z * side + x].height;
+            for t in &surfaces {
+                for (i, j) in (0..=8).flat_map(|i| (0..=8 - i).map(move |j| (i, j))) {
+                    let (v, w) = (f64::from(i) / 8.0, f64::from(j) / 8.0);
+                    let at = |k: usize| t[0][k] * (1.0 - v - w) + t[1][k] * v + t[2][k] * w;
+                    let (fx, fz) = (at(0) / spacing, at(2) / spacing);
+                    let (x, z) = (fx as usize, fz as usize);
+                    let (tx, tz) = (fx.fract(), fz.fract());
+                    let near = h(x, z) * (1.0 - tx) + h(x + 1, z) * tx;
+                    let far = h(x, z + 1) * (1.0 - tx) + h(x + 1, z + 1) * tx;
+                    let under = near * (1.0 - tz) + far * tz;
+                    assert!(
+                        under <= at(1) + 1e-6,
+                        "ground {under} over the road at {} {} {} ({max_slope:?}, {spacing})",
+                        at(0),
+                        at(1),
+                        at(2)
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

@@ -53,6 +53,49 @@ impl Default for Earthworks {
     }
 }
 
+/// Highest the ground may be at sample `p` so that, up to its neighbours `cell` metres away, no
+/// ground between samples rises above the triangle: the height of its plane at `p`. Between
+/// samples that all stay under one plane the ground stays under it too, so that on an even slope
+/// nothing is dug and only creases are.
+fn ceiling(t: &[[f64; 3]; 3], p: Point, cell: f64) -> Option<f64> {
+    // Triangles that only touch the square do not reach any ground of this sample.
+    let half = cell - 1e-3;
+    // Most samples of a footprint's reach are nowhere near it: decide that without clipping.
+    let apart = |axis: usize, centre: f64| {
+        t.iter().all(|v| v[axis] > centre + half) || t.iter().all(|v| v[axis] < centre - half)
+    };
+    if apart(0, p.x) || apart(2, p.z) {
+        return None;
+    }
+    let mut part = t.to_vec();
+    for (axis, sign, centre) in [(0, 1.0, p.x), (0, -1.0, p.x), (2, 1.0, p.z), (2, -1.0, p.z)] {
+        let inside = |v: [f64; 3]| half - sign * (v[axis] - centre);
+        let mut kept = Vec::with_capacity(part.len() + 1);
+        for (i, &v) in part.iter().enumerate() {
+            let w = part[(i + 1) % part.len()];
+            let (s, t) = (inside(v), inside(w));
+            if s >= 0.0 {
+                kept.push(v);
+            }
+            if s * t < 0.0 {
+                kept.push([0, 1, 2].map(|k| v[k] + (w[k] - v[k]) * s / (s - t)));
+            }
+        }
+        part = kept;
+    }
+    let lowest = part.iter().map(|v| v[1]).reduce(f64::min)?;
+    let [a, b, c] = t.map(xz);
+    let den = geom::cross(geom::sub(b, a), geom::sub(c, a));
+    if den.abs() < 1e-9 {
+        return Some(lowest);
+    }
+    let v = geom::cross(geom::sub(p, a), geom::sub(c, a)) / den;
+    let w = geom::cross(geom::sub(b, a), geom::sub(p, a)) / den;
+    let plane = t[0][1] * (1.0 - v - w) + t[1][1] * v + t[2][1] * w;
+    // A sliver can tilt its plane wildly: never dig more than a 45 degree slope would need.
+    Some(plane.max(lowest - cell))
+}
+
 /// Horizontal distance from `p` to the triangle and the road height there.
 fn measure(t: &[[f64; 3]; 3], p: Point) -> (f64, f64) {
     let [a, b, c] = t.map(xz);
@@ -132,6 +175,8 @@ struct Sample {
     /// Distance and height of a footpath here. It only lowers what the roads make of the
     /// ground: replacing that would dig their embankments away from under the path.
     cap: Option<(f64, f64)>,
+    /// Limit that keeps the ground between samples under every road surface.
+    ceiling: f64,
     lower: f64,
     upper: f64,
 }
@@ -141,6 +186,7 @@ impl Default for Sample {
         Self {
             flat: None,
             cap: None,
+            ceiling: f64::INFINITY,
             lower: f64::NEG_INFINITY,
             upper: f64::INFINITY,
         }
@@ -195,7 +241,9 @@ impl Sample {
             None if self.lower > self.upper => 0.5 * (self.lower + self.upper),
             None => ground.max(self.lower).min(self.upper),
         };
-        self.cap.map_or(roads, |(_, level)| roads.min(level))
+        self.cap
+            .map_or(roads, |(_, level)| roads.min(level))
+            .min(self.ceiling)
     }
 
     /// Whether the place is on the road bed or a footpath.
@@ -279,6 +327,9 @@ impl Earthworks {
                     {
                         let shore = shores.get(index).copied().flatten();
                         sample.add(f, p, shoulder, self.cut_run, self.fill_run, shore);
+                        if let Some(limit) = ceiling(&f.triangle, p, grid.spacing) {
+                            sample.ceiling = sample.ceiling.min(limit - BED);
+                        }
                     }
                 }
             }
