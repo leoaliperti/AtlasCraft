@@ -106,7 +106,7 @@ mod tests {
                 "The map is larger than the largest Landscape: heights were resampled to {n} m per quad.",
             ])
             .chain(crate::asset_panel::CATEGORIES.map(|(_, name)| name))
-            .chain([crate::view::PAINT_REFUSED, crate::view::OBJECT_REFUSED, crate::view::ROAD_REFUSED])
+            .chain([crate::view::PAINT_REFUSED, crate::view::OBJECT_REFUSED, crate::view::ROAD_REFUSED, crate::view::PLACE_REFUSED])
             .chain(["Smooth curve", "Sharp corner", "Delete point", "Delete stretch", "A stretch of road would be too short or too long"])
             .chain([
                 "Density (per 100 m²)",
@@ -152,6 +152,17 @@ mod tests {
                 "too steep",
                 "on objects",
                 "too close",
+            ])
+            .chain([
+                "Drag to paint the ground and the roads; [ and ] change the radius, Esc cancels",
+                "Surface",
+                "Zone",
+                "Name",
+                "Remove start point",
+                "Remove bounds",
+                "Delete zone",
+                "Drag around the playable area, or click its corners and press Enter; Backspace takes a corner back, Esc cancels",
+                "Drag around the zone, or click its corners and press Enter; Backspace takes a corner back, Esc cancels",
             ])
             .chain([
                 "Roundabout (O)",

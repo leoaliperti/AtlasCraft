@@ -13,8 +13,10 @@ use crate::brush::{self, Tail};
 use crate::command::{Command, CommandError, Stroke, within};
 use crate::history::{DEFAULT_BUDGET, History, Step};
 use crate::object::{self, Layer, MAX_COVERED_SAMPLES, MAX_OBJECTS, Object, Placed, Site, Solid};
+use crate::places::Places;
 use crate::roads::{self, RoadWarning};
 use crate::scatter::{self, Cells, Kind, PaintReport, Preset};
+use crate::surface::{SurfaceChunk, Surfaces};
 use crate::terrain::{CHUNK_LEN, CHUNK_SAMPLES, Chunk, ChunkKey, MAX_COORDINATE, Terrain};
 use crate::water::{self, Bed, Fill, Lake, River};
 
@@ -87,6 +89,12 @@ pub struct Changes {
     pub roads: bool,
     /// Chunks whose road meshes changed, see [`Document::road_chunk_mesh`].
     pub road_chunks: BTreeSet<ChunkKey>,
+    /// Painted surfaces changed. What shows them is in `remesh` and `road_chunks`.
+    pub surfaces: bool,
+    /// The start, the bounds or a zone changed.
+    pub places: bool,
+    /// The zone the command made.
+    pub new_zone: Option<u64>,
     /// Road segments the command made.
     pub new_segments: Vec<u32>,
     /// Road nodes the command made.
@@ -102,6 +110,8 @@ impl Changes {
             && !self.instances
             && !self.presets
             && !self.roads
+            && !self.surfaces
+            && !self.places
     }
 
     /// Notes the difference between two versions of a chunk. Returns false if they are equal.
@@ -126,6 +136,14 @@ impl Changes {
 /// The chunks a site's layer reaches.
 fn layer_chunks(site: &Site) -> impl Iterator<Item = ChunkKey> + '_ {
     site.layer.iter().flat_map(|l| l.rect.chunks())
+}
+
+/// A yaw brought to `0..360` degrees.
+fn turn(yaw: f64) -> Result<f64, CommandError> {
+    within("yaw", yaw, -1e6, 1e6)?;
+    let yaw = yaw.rem_euclid(360.0);
+    // A tiny negative angle rounds up to a full turn.
+    Ok(if yaw < 360.0 { yaw } else { 0.0 })
 }
 
 /// The lowest and highest local position of the samples that differ, if any.
@@ -184,6 +202,8 @@ pub struct Document {
     roads: Arc<roads::Layer>,
     /// The layer built to check the road command being applied, kept to not build it twice.
     prepared: Option<Arc<roads::Layer>>,
+    surfaces: Surfaces,
+    places: Arc<Places>,
     /// `graded` with the objects' layers over it. All share untouched chunks with `base`.
     effective: Terrain,
     /// Height of river and lake water per sample, derived.
@@ -229,6 +249,8 @@ impl Document {
             network: Arc::default(),
             roads: Arc::default(),
             prepared: None,
+            surfaces: Surfaces::new(settings.cell_size.into()),
+            places: Arc::default(),
             effective: terrain.clone(),
             water: Terrain::new(settings.cell_size.into()),
             base: terrain,
@@ -285,6 +307,10 @@ impl Document {
         document.kinds = parts.kinds.into_iter().map(Arc::new).collect();
         document.next_id = parts.next_id;
         step.roads = Some(Arc::new(parts.roads));
+        for (key, chunk) in parts.surfaces {
+            step.surfaces.insert(key, Some(Arc::new(chunk)));
+        }
+        step.places = Some(Arc::new(parts.places));
         // A network that cannot be built must not load as a map without roads.
         let network = step.roads.as_deref()?;
         roads::build(network, &document.base, &document.water).ok()?;
@@ -484,6 +510,21 @@ impl Document {
         &self.roads.warnings
     }
 
+    /// The centre lines of the roads and paths with their heights, joined across junctions.
+    pub fn road_lines(&self) -> Vec<atlascraft_roads::lines::Line> {
+        atlascraft_roads::lines::lines(&self.network, &self.roads.geometry.profile)
+    }
+
+    /// What is painted over the ground and the roads.
+    pub fn surfaces(&self) -> &Surfaces {
+        &self.surfaces
+    }
+
+    /// The start, the bounds and the zones.
+    pub fn places(&self) -> &Places {
+        &self.places
+    }
+
     /// The road meshes, split by the chunk each triangle's centre lies in.
     pub fn road_chunks(&self) -> impl Iterator<Item = (ChunkKey, &Meshes)> {
         self.roads
@@ -537,7 +578,16 @@ impl Document {
             | Command::LakeDelete { .. }
             | Command::BrushPresetCreate(_)
             | Command::BrushPresetDelete { .. }
-            | Command::ScatterErase { .. } => self.edit(command)?,
+            | Command::ScatterErase { .. }
+            | Command::SurfacePaint { .. }
+            | Command::SurfaceErase { .. } => self.edit(command)?,
+            Command::StartSet { .. }
+            | Command::StartRemove
+            | Command::BoundsSet { .. }
+            | Command::BoundsRemove
+            | Command::ZoneAdd { .. }
+            | Command::ZoneSet { .. }
+            | Command::ZoneDelete { .. } => self.edit_places(command)?,
             Command::BrushPaint {
                 preset,
                 points,
@@ -683,12 +733,6 @@ impl Document {
                 within("position", value, -MAX_COORDINATE, MAX_COORDINATE)?;
             }
             Ok::<_, CommandError>(p)
-        };
-        let turn = |yaw: f64| {
-            within("yaw", yaw, -1e6, 1e6)?;
-            let yaw = yaw.rem_euclid(360.0);
-            // A tiny negative angle rounds up to a full turn.
-            Ok::<_, CommandError>(if yaw < 360.0 { yaw } else { 0.0 })
         };
         let object = match command {
             Command::ObjectPlace {
@@ -842,6 +886,33 @@ impl Document {
             };
             replaced.presets.insert(name, old);
             changes.presets = true;
+        }
+
+        for (key, chunk) in step.surfaces {
+            let old = self.surfaces.chunk(key).cloned();
+            if old == chunk {
+                continue;
+            }
+            self.surfaces.replace(key, chunk);
+            replaced.surfaces.insert(key, old);
+            changes.surfaces = true;
+            // A chunk draws the cells that reach into the next one, and a road triangle may
+            // stick out of the chunk it belongs to.
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let near = (key.0 + dx, key.1 + dz);
+                    if dx < 1 && dz < 1 {
+                        changes.remesh.insert(near);
+                    }
+                    if self.roads.meshes.contains_key(&near) {
+                        changes.road_chunks.insert(near);
+                    }
+                }
+            }
+        }
+        if let Some(places) = step.places.filter(|places| **places != *self.places) {
+            replaced.places = Some(std::mem::replace(&mut self.places, places));
+            changes.places = true;
         }
 
         for (key, list) in step.scatter {
@@ -1018,7 +1089,7 @@ impl Document {
                     changes.road_chunks.insert(*key);
                 }
             }
-            if !changes.road_chunks.is_empty() {
+            if old.meshes != self.roads.meshes {
                 changes.roads = true;
                 // Painted instances give way to roads.
                 changes.instances |= !self.scatter.is_empty();
@@ -1132,4 +1203,6 @@ pub(crate) struct Parts {
     pub(crate) scatter: BTreeMap<(i32, i32), Vec<scatter::Stored>>,
     pub(crate) next_id: u64,
     pub(crate) roads: Network,
+    pub(crate) surfaces: BTreeMap<ChunkKey, SurfaceChunk>,
+    pub(crate) places: Places,
 }

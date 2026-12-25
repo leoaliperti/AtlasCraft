@@ -1,5 +1,6 @@
 //! Turns one chunk of the terrain into triangles.
 
+use atlascraft_core::surface::{Surface, Surfaces};
 use atlascraft_core::{ChunkKey, Terrain, terrain};
 use glam::Vec3;
 
@@ -18,6 +19,16 @@ const SKIRT_DEPTH: f32 = 8.0;
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    /// Linear colour of the surface painted here and how much of it shows, premultiplied so that
+    /// it fades out evenly towards ground that is not painted.
+    pub paint: [f32; 4],
+}
+
+fn paint_of(surface: Option<Surface>) -> [f32; 4] {
+    surface.map_or([0.0; 4], |surface| {
+        let [r, g, b] = surface.color().map(|c| (f32::from(c) / 255.0).powf(2.2));
+        [r, g, b, 1.0]
+    })
 }
 
 /// The triangles of one chunk and the box around them.
@@ -31,7 +42,11 @@ pub struct ChunkMesh {
 
 /// Two triangles for every cell whose lowest corner is in the chunk, and a wall under every
 /// cell edge above the shore that borders nothing. `None` when the chunk draws no cell.
-pub fn chunk_mesh(terrain: &Terrain, (key_x, key_z): ChunkKey) -> Option<ChunkMesh> {
+pub fn chunk_mesh(
+    terrain: &Terrain,
+    surfaces: &Surfaces,
+    (key_x, key_z): ChunkKey,
+) -> Option<ChunkMesh> {
     let size = terrain.cell_size();
     let (base_x, base_z) = (key_x.checked_mul(CELLS)?, key_z.checked_mul(CELLS)?);
     let heights: Vec<Option<f32>> = (0..WINDOW)
@@ -79,6 +94,7 @@ pub fn chunk_mesh(terrain: &Terrain, (key_x, key_z): ChunkKey) -> Option<ChunkMe
                 vertices.push(Vertex {
                     position: position(x + dx, z + dz, height),
                     normal: terrain::normal_from(sample, x + dx, z + dz, size).to_array(),
+                    paint: paint_of(surfaces.sample(base_x + x + dx, base_z + z + dz)),
                 });
                 if let Some(slot) = slot {
                     *slot = Some(index);
@@ -104,6 +120,7 @@ pub fn chunk_mesh(terrain: &Terrain, (key_x, key_z): ChunkKey) -> Option<ChunkMe
                     vertices.push(Vertex {
                         position: position(x + end.0, z + end.1, height),
                         normal: out.to_array(),
+                        paint: [0.0; 4],
                     });
                 }
                 indices.extend([0, 1, 2, 2, 1, 3].map(|i| first + i));
@@ -154,11 +171,17 @@ mod tests {
 
     #[test]
     fn chunks_meet_without_seams_or_walls_between_them() {
-        let document = island();
+        let mut document = island();
+        let paint = Command::SurfacePaint {
+            surface: Surface::Mud,
+            points: vec![[0.0, 0.0]],
+            radius: 5.0,
+        };
+        assert!(document.execute(&paint).is_ok());
         let terrain = document.terrain();
         let meshes: Vec<_> = terrain
             .chunks()
-            .filter_map(|(key, _)| chunk_mesh(terrain, key))
+            .filter_map(|(key, _)| chunk_mesh(terrain, document.surfaces(), key))
             .collect();
         assert_eq!(meshes.len(), 4);
         let mut surface = BTreeMap::new();
@@ -172,6 +195,8 @@ mod tests {
                 continue;
             }
             let at = [vertex.position[0] as i32, vertex.position[2] as i32];
+            let inside = vertex.position[0].hypot(vertex.position[2]) <= 5.0;
+            assert_eq!(vertex.paint[3] == 1.0, inside, "{at:?}");
             if let Some(other) = surface.insert(at, *vertex) {
                 assert_eq!(other, *vertex);
                 shared += 1;

@@ -34,7 +34,7 @@ fn a_saved_map_reopens_within_a_centimetre() {
 }
 
 #[test]
-fn a_version_2_project_still_opens() {
+fn older_projects_still_open() {
     let mut writer = Writer::new();
     let chunk = vec![0; 128 * 128 * 4];
     for (name, data) in [
@@ -49,6 +49,28 @@ fn a_version_2_project_still_opens() {
     }
     let loaded = Document::from_bytes(&writer.finish().unwrap()).unwrap();
     assert_eq!(loaded.terrain().height_at(10.0, 10.0), Some(0.0));
+
+    let mut writer = Writer::new();
+    for (name, data) in [
+        (
+            "project.json",
+            &br#"{"format":"atlascraft-project","version":4,"settings":{"cell_size":1}}"#[..],
+        ),
+        ("chunks/0_0.bin", &chunk),
+        ("objects.json", br#"{"next_id":8,"objects":[]}"#),
+        (
+            "water.json",
+            br#"{"rivers":[{"id":3,"points":[[5,5],[100,5]],"width":4,"depth":1}],"lakes":[]}"#,
+        ),
+        ("brushes.json", br#"{"presets":[]}"#),
+        ("scatter.json", br#"{"kinds":[]}"#),
+        ("scatter.bin", b""),
+    ] {
+        writer.add(name, data, Compression::Deflated).unwrap();
+    }
+    let loaded = Document::from_bytes(&writer.finish().unwrap()).unwrap();
+    assert_eq!(loaded.rivers().count(), 1);
+    assert!(loaded.surfaces().is_empty() && loaded.places().start().is_none());
 }
 
 #[test]
@@ -77,10 +99,10 @@ fn hostile_files_are_refused_without_panicking() {
     ] {
         assert!(load(&[("project.json", manifest), (name, data)]).is_err());
     }
-    let newer: &[u8] = br#"{"format":"atlascraft-project","version":5}"#;
+    let newer: &[u8] = br#"{"format":"atlascraft-project","version":6}"#;
     assert!(matches!(
         load(&[("project.json", newer)]),
-        Err(ProjectError::Version(5))
+        Err(ProjectError::Version(6))
     ));
     assert!(load(&[("chunks/0_0.bin", &chunk)]).is_err());
 

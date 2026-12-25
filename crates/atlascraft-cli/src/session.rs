@@ -509,7 +509,17 @@ impl Call<'_> {
             | "brush_preset_create"
             | "brush_preset_delete"
             | "brush_paint"
-            | "scatter_erase" => self.single(name, args),
+            | "scatter_erase"
+            | "surface_paint"
+            | "surface_erase"
+            | "start_set"
+            | "start_remove"
+            | "bounds_set"
+            | "bounds_remove"
+            | "zone_add"
+            | "zone_set"
+            | "zone_delete" => self.single(name, args),
+            "place_list" => Ok(Reply::Data(self.places())),
             "road_draw" => self.single(name, args),
             "road_edit" => self.road_edit(args),
             "road_list" => self.road_list(&parse(args)?),
@@ -580,7 +590,14 @@ impl Call<'_> {
             "road_segments": self.map.document().road_network().segments().count(),
             "road_warnings": self.map.document().road_warnings().len(),
             "dry_lakes": self.dry_lakes(),
+            "painted_surfaces_m2": self.map.document().surfaces().areas(),
+            "zones": self.map.document().places().zones().count(),
         })
+    }
+
+    fn places(&self) -> Value {
+        let places = self.map.document().places();
+        json!({"start": places.start(), "bounds": places.bounds(), "zones": places.zones().collect::<Vec<_>>()})
     }
 
     /// Lakes that hold no water as the ground is now.
@@ -742,6 +759,7 @@ impl Call<'_> {
         let mut total = Changes::default();
         let mut placed = Vec::new();
         let mut painted = Vec::new();
+        let mut zones = Vec::new();
         for (index, command) in commands.iter().enumerate() {
             match self.map.execute(command) {
                 Ok(changes) => {
@@ -754,6 +772,9 @@ impl Call<'_> {
                     total.instances |= changes.instances;
                     total.presets |= changes.presets;
                     total.roads |= changes.roads;
+                    total.surfaces |= changes.surfaces;
+                    total.places |= changes.places;
+                    zones.extend(changes.new_zone);
                     total.new_segments.extend(changes.new_segments);
                     total.new_nodes.extend(changes.new_nodes);
                     painted.extend(changes.painted);
@@ -777,6 +798,11 @@ impl Call<'_> {
         {
             data["placed"] = json!(placed);
         }
+        if !zones.is_empty()
+            && let Reply::Data(data) = &mut reply
+        {
+            data["new_zones"] = json!(zones);
+        }
         if !painted.is_empty()
             && let Reply::Data(data) = &mut reply
         {
@@ -799,6 +825,8 @@ impl Call<'_> {
             "instances_changed": changes.instances,
             "presets_changed": changes.presets,
             "roads_changed": changes.roads,
+            "surfaces_changed": changes.surfaces,
+            "places_changed": changes.places,
             "road_warnings": self.warnings(),
             "map": self.summary(),
         }))
@@ -965,7 +993,27 @@ impl Call<'_> {
                 data
             })
             .collect();
+        let roads: Vec<Value> = document
+            .road_lines()
+            .iter()
+            .filter(|line| {
+                line.segments.iter().any(|id| {
+                    let ends = network.segment(*id).map(|s| inside(s.a) || inside(s.b));
+                    ends.unwrap_or(false)
+                })
+            })
+            .take(MAX_LISTED)
+            .map(|line| {
+                json!({
+                    "segments": line.segments.iter().map(|s| s.0).collect::<Vec<_>>(),
+                    "width": line.kind.width(),
+                    "length": metres(line.length()),
+                    "closed": line.closed,
+                })
+            })
+            .collect();
         Ok(Reply::Data(json!({
+            "roads": roads,
             "nodes": listed,
             "segments": lines,
             "not_listed": {"nodes": nodes.count(), "segments": segments.count()},
@@ -1052,7 +1100,6 @@ impl Call<'_> {
 
     fn render_top(&self, args: &TopArgs) -> Result<Reply, ToolError> {
         let document = self.map.document();
-        let terrain = document.terrain();
         let (min, max) = match (args.min_x, args.min_z, args.max_x, args.max_z) {
             (Some(x0), Some(z0), Some(x1), Some(z1)) => ([x0, z0], [x1, z1]),
             (None, None, None, None) => {
@@ -1076,8 +1123,15 @@ impl Call<'_> {
                 .max(1.0)
         });
         let [width, height] = pixels.map(|p| p as u32);
-        let water = Some(document.water());
-        let mut picture = preview::top_down(terrain, min, max, width, height, water);
+        let mut picture = preview::top_down(
+            document.terrain(),
+            min,
+            max,
+            width,
+            height,
+            Some(document.water()),
+            Some(document.surfaces()),
+        );
         preview::draw_roads(&mut picture, min, max, document);
         // At least a pixel and a half wide, so that small instances do not vanish.
         let dot = (0.75 * (max[0] - min[0]) / f64::from(width.max(1))) as f32;
@@ -1111,6 +1165,7 @@ impl Call<'_> {
             let color = view::category_color(placed.object.asset.info().category);
             preview::draw_footprint(&mut picture, min, max, &footprint, color);
         }
+        preview::draw_places(&mut picture, min, max, document.places());
         let info = json!({
             "min_x": min[0], "min_z": min[1], "max_x": max[0], "max_z": max[1],
             "width": picture.width, "height": picture.height,

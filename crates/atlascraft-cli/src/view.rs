@@ -3,9 +3,8 @@
 use std::collections::HashMap;
 
 use atlascraft_core::asset::Category;
-use atlascraft_core::preview::{Picture, SEA_COLOR, road_color, surface_color, water_color};
-use atlascraft_core::road_model::mesh::Meshes;
-use atlascraft_core::{Document, Placed, Scattered, Terrain, query, to_world};
+use atlascraft_core::preview::{Picture, SEA_COLOR, ground_color, road_color, water_color};
+use atlascraft_core::{Document, Placed, Scattered, Surface, query, to_world};
 use craft_raster3d::{
     Camera, Limits, Material, Projection, RenderError, Scene, Vertex, linear_to_srgb,
     srgb_to_linear, try_render_cpu,
@@ -234,9 +233,10 @@ impl Mesh {
     }
 
     /// Road and bridge surfaces, shaded by where they face.
-    fn roads(&mut self, meshes: &Meshes) {
-        for (&material, mesh) in &meshes.0 {
-            let base = road_color(material);
+    fn roads(&mut self, document: &Document) {
+        let meshes = &document.road_geometry().meshes;
+        for ((material, paint), mesh) in document.surfaces().over_roads(meshes) {
+            let base = paint.map_or_else(|| road_color(material), Surface::color);
             for triangle in mesh.indices.as_chunks::<3>().0 {
                 let [a, b, c] = triangle.map(|i| {
                     let p = mesh.positions.get(i as usize).copied().unwrap_or_default();
@@ -252,7 +252,8 @@ impl Mesh {
     }
 
     /// The ground between `min` and `max`, one quad every `step` samples.
-    fn terrain(&mut self, terrain: &Terrain, min: [i32; 2], max: [i32; 2], step: i32) {
+    fn terrain(&mut self, document: &Document, min: [i32; 2], max: [i32; 2], step: i32) {
+        let terrain = document.terrain();
         let cell = terrain.cell_size();
         let height = |x: i32, z: i32| terrain.sample(x, z);
         let at = |x: i32, z: i32, y: f32| Vec3::new(x as f32 * cell, y, z as f32 * cell);
@@ -276,9 +277,10 @@ impl Mesh {
                 let p10 = at(x + step, z, h10);
                 let p01 = at(x, z + step, h01);
                 let p11 = at(x + step, z + step, h11);
+                let painted = document.surfaces().sample(x, z);
                 for [a, b, c] in [[p00, p01, p10], [p10, p01, p11]] {
                     let normal = (b - a).cross(c - a).normalize_or(Vec3::Y);
-                    let color = surface_color((a.y + b.y + c.y) / 3.0, normal);
+                    let color = ground_color((a.y + b.y + c.y) / 3.0, normal, painted);
                     self.triangle([a, b, c], color);
                 }
                 // Walls down to the water where raised ground borders nothing.
@@ -348,13 +350,13 @@ pub fn render(document: &Document, args: &ViewArgs) -> Result<(Picture, Value), 
         step = (extent / cell / MAX_QUADS).ceil().max(1.0) as i32;
         let sample = |metres: f64| (metres / cell).round() as i32;
         mesh.terrain(
-            terrain,
+            document,
             [sample(min[0]), sample(min[1])],
             [sample(max[0]), sample(max[1])],
             step,
         );
     }
-    mesh.roads(&document.road_geometry().meshes);
+    mesh.roads(document);
     let mut budget = MAX_MODEL_TRIANGLES;
     let mut boxes = 0;
     for placed in document.placements() {

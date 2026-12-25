@@ -78,7 +78,7 @@ pub fn run(options: Options) -> Result<(), String> {
         outcome: Rc::clone(&outcome),
     });
     let wants_screenshot = screenshot.is_some();
-    let demo = options.demo;
+    let opened = options.opened;
     let native = native_options(&spec);
     let creator = move |cc: &eframe::CreationContext<'_>| {
         let context = cc.egui_ctx.clone();
@@ -108,7 +108,7 @@ pub fn run(options: Options) -> Result<(), String> {
             render_state,
             translator,
             &cc.egui_ctx,
-            demo,
+            opened,
             Folders {
                 recovery: recovery_dir,
                 agents: agents_dir,

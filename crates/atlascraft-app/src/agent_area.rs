@@ -5,8 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use atlascraft_core::places::Places;
 use atlascraft_core::road_model::graph::Network;
 use atlascraft_core::scatter::SQUARE_SIZE;
+use atlascraft_core::surface::Surfaces;
 use atlascraft_core::terrain::CHUNK_SAMPLES;
 use atlascraft_core::{Changes, Chunk, ChunkKey, Document, Terrain};
 
@@ -54,6 +56,9 @@ pub struct Watch {
     positions: BTreeMap<u64, [f64; 2]>,
     objects: BTreeSet<u64>,
     squares: BTreeSet<(i32, i32)>,
+    surfaces: Surfaces,
+    painted: bool,
+    places: Places,
 }
 
 impl Watch {
@@ -65,12 +70,16 @@ impl Watch {
             positions: document.objects().map(|o| (o.id, o.position)).collect(),
             objects: BTreeSet::new(),
             squares: BTreeSet::new(),
+            surfaces: document.surfaces().clone(),
+            painted: false,
+            places: document.places().clone(),
         }
     }
 
     pub fn note(&mut self, changes: &Changes) {
         self.objects.extend(&changes.objects);
         self.squares.extend(&changes.squares);
+        self.painted |= changes.surfaces;
     }
 
     /// What differs now; `None` if the change has no place, as a brush preset has none.
@@ -93,7 +102,45 @@ impl Watch {
             let min = [f64::from(x) * SQUARE_SIZE, f64::from(z) * SQUARE_SIZE];
             include(&mut area, min, min.map(|v| v + SQUARE_SIZE));
         }
+        if self.painted {
+            let cell = f64::from(document.terrain().cell_size());
+            surface_area(&mut area, &self.surfaces, document.surfaces(), cell);
+        }
+        place_area(&mut area, &self.places, document.places());
         area
+    }
+}
+
+/// The samples painted differently.
+fn surface_area(area: &mut Option<Area>, before: &Surfaces, after: &Surfaces, cell: f64) {
+    for (low, high) in [before.extent(), after.extent()].into_iter().flatten() {
+        for z in low[1]..=high[1] {
+            for x in low[0]..=high[0] {
+                if before.sample(x, z) != after.sample(x, z) {
+                    around(area, [f64::from(x) * cell, f64::from(z) * cell], cell);
+                }
+            }
+        }
+    }
+}
+
+/// The start, bounds and zones that were added, removed or altered.
+fn place_area(area: &mut Option<Area>, before: &Places, after: &Places) {
+    for (one, other) in [(before, after), (after, before)] {
+        if let Some(start) = one.start().filter(|_| one.start() != other.start()) {
+            around(area, start.position, OBJECT_MARGIN);
+        }
+        let bounds = one.bounds().filter(|_| one.bounds() != other.bounds());
+        let zones = one
+            .zones()
+            .filter(|zone| other.zone(zone.id) != Some(*zone));
+        for &corner in bounds
+            .into_iter()
+            .chain(zones.map(|z| z.points.as_slice()))
+            .flatten()
+        {
+            around(area, corner, 0.0);
+        }
     }
 }
 

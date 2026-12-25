@@ -23,11 +23,17 @@ struct Terrain {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) world: vec3<f32>,
+    // The painted surface: premultiplied linear colour and coverage.
+    @location(2) paint: vec4<f32>,
 }
 
 @vertex
-fn terrain_vertex(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>) -> Terrain {
-    return Terrain(frame.view_projection * vec4<f32>(position, 1.0), normal, position);
+fn terrain_vertex(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) paint: vec4<f32>,
+) -> Terrain {
+    return Terrain(frame.view_projection * vec4<f32>(position, 1.0), normal, position, paint);
 }
 
 @fragment
@@ -40,6 +46,7 @@ fn terrain_fragment(in: Terrain) -> @location(0) vec4<f32> {
     var albedo = mix(sand, grass, smoothstep(0.7, 2.0, height));
     let steep = smoothstep(0.18, 0.35, 1.0 - normal.y) * smoothstep(-0.5, 1.5, height);
     albedo = mix(albedo, rock, max(smoothstep(14.0, 22.0, height), steep));
+    albedo = albedo * (1.0 - in.paint.a) + in.paint.rgb;
     let light = daylight(normal);
     // The sea bed darkens with depth until it looks like open water.
     // The very rim of painted land, barely above zero, is hidden too: it ends in square cells.

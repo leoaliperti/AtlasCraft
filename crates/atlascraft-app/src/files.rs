@@ -223,7 +223,7 @@ impl Files {
         }
     }
 
-    fn open(&mut self, path: PathBuf, session: &mut Session, t: &Translator) {
+    pub fn open(&mut self, path: PathBuf, session: &mut Session, t: &Translator) {
         match Document::load(&path) {
             Ok(document) => {
                 self.discard_copy(session.id());

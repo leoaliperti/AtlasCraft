@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use atlascraft_core::preview::{BOUNDS_COLOR, START_COLOR, ZONE_COLOR, start_arrow};
 use atlascraft_core::road_model::graph::{CornerStyle, NodeId};
 use atlascraft_core::scatter::SQUARE_SIZE;
 use atlascraft_core::{
@@ -74,6 +75,7 @@ pub struct Options<'a> {
 pub type Refused = (&'static str, CommandError);
 pub const PAINT_REFUSED: &str = "Could not paint";
 pub const OBJECT_REFUSED: &str = "Could not change the object";
+pub const PLACE_REFUSED: &str = "Could not change the place";
 pub const ROAD_REFUSED: &str = "Could not change the road";
 
 /// What the user sees, for an agent.
@@ -492,6 +494,8 @@ impl MapView {
                 (lanes * 3.25 / 2.0, 0.0, false)
             }
             Some(Kind::Path) => (settings.way.path_width / 2.0, 0.0, false),
+            Some(Kind::Surface) => (settings.surface_radius, 0.0, false),
+            Some(Kind::Start | Kind::Bounds | Kind::Zone) => (1.0, 0.0, false),
         };
         let outline = center
             .filter(|_| self.pivot.is_none() && !selecting && !self.editing.is_dragging())
@@ -504,6 +508,7 @@ impl MapView {
                 square,
             });
         self.draw(ui, rect, outline);
+        self.draw_places(ui, rect, session);
         if let Some(area) = session.agent_area() {
             self.draw_area(ui, rect, session, area);
         }
@@ -824,6 +829,54 @@ impl MapView {
         }
     }
 
+    /// The bounds, the zones with their names and the start, laid on the ground as they are or
+    /// as the drawing would leave them.
+    fn draw_places(&self, ui: &Ui, rect: Rect, session: &Session) {
+        let planned = self.preview.plan.as_ref().and_then(|p| p.as_ref().ok());
+        let document = planned.map_or(session.document(), |plan| &plan.document);
+        let places = document.places();
+        let screen = self.projector(rect, document.terrain());
+        let painter = ui.painter_at(rect);
+        let color = |[r, g, b]: [u8; 3]| egui::Color32::from_rgb(r, g, b);
+        if let Some(bounds) = places.bounds() {
+            let stroke = egui::Stroke::new(2.5, color(BOUNDS_COLOR));
+            outline_on_ground(&painter, &screen, bounds, stroke);
+        }
+        for zone in places.zones() {
+            let stroke = egui::Stroke::new(1.5, color(ZONE_COLOR));
+            outline_on_ground(&painter, &screen, &zone.points, stroke);
+            let count = zone.points.len().max(1) as f64;
+            let middle = [0, 1].map(|i| zone.points.iter().map(|p| p[i]).sum::<f64>() / count);
+            if let Some(at) = screen(middle) {
+                let font = egui::TextStyle::Body.resolve(ui.style());
+                let text = painter.layout_no_wrap(zone.name.clone(), font, color(ZONE_COLOR));
+                let back = Rect::from_center_size(at, text.size());
+                let shade = egui::Color32::from_black_alpha(150);
+                painter.rect_filled(back.expand2(egui::vec2(6.0, 2.0)), 4.0, shade);
+                painter.galley(back.min, text, color(ZONE_COLOR));
+            }
+        }
+        if let Some(start) = places.start() {
+            let arrow: Vec<Pos2> = start_arrow(start).into_iter().filter_map(&screen).collect();
+            if let &[tip, left, tail, right] = arrow.as_slice() {
+                // The arrow is hollow at the back, so it is filled as two triangles.
+                for half in [[tip, left, tail], [tip, tail, right]] {
+                    painter.add(egui::Shape::convex_polygon(
+                        half.to_vec(),
+                        color(START_COLOR),
+                        egui::Stroke::NONE,
+                    ));
+                }
+                // Far away the arrow is only a few pixels long.
+                let ring = egui::Stroke::new(2.0, color(START_COLOR));
+                let radius = tip.distance(tail).max(9.0) * 1.3;
+                painter.circle_stroke(tail, radius, ring);
+                let facing = (tip - tail).normalized();
+                painter.line_segment([tail + facing * radius, tail + facing * radius * 2.0], ring);
+            }
+        }
+    }
+
     /// The circle of the roundabout under the pointer or selected, red if it is refused.
     fn draw_ring(
         &self,
@@ -1117,7 +1170,7 @@ impl MapView {
         result
     }
 
-    /// Draws rivers, lakes, forests and brush strokes with the left button; the map changes only
+    /// Draws rivers, lakes, forests, surfaces, places and brush strokes with the left button; the map changes only
     /// when a drawing is finished.
     fn draw_input(
         &mut self,
@@ -1269,14 +1322,16 @@ impl MapView {
         hover: Option<[f64; 2]>,
     ) {
         let screen = self.projector(rect, session.terrain());
-        let points: Vec<Pos2> = self
-            .drawing
-            .line(kind, settings, hover)
-            .into_iter()
-            .filter_map(screen)
-            .collect();
+        let line = self.drawing.line(kind, settings, hover);
+        let points: Vec<Pos2> = line.into_iter().filter_map(screen).collect();
         let painter = ui.painter_at(rect);
         let stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+        if kind.is_outline()
+            && let [first, _, .., last] = points.as_slice()
+        {
+            let closing = egui::Stroke::new(1.0, egui::Color32::WHITE.gamma_multiply(0.6));
+            painter.line_segment([*last, *first], closing);
+        }
         for pair in points.windows(2) {
             if let &[a, b] = pair {
                 painter.line_segment([a, b], stroke);
@@ -1302,6 +1357,16 @@ impl MapView {
                 "Click points or drag a line; Enter, double-click or right-click makes the path, Backspace takes a point back, Esc cancels. Click an existing road to edit it, Ctrl+click to start on it",
             ),
             Kind::Forest | Kind::Brush => t("Drag to paint; release to confirm, Esc to cancel"),
+            Kind::Surface => {
+                t("Drag to paint the ground and the roads; [ and ] change the radius, Esc cancels")
+            }
+            Kind::Start => t("Click where play starts, or drag from there towards where it faces"),
+            Kind::Bounds => t(
+                "Drag around the playable area, or click its corners and press Enter; Backspace takes a corner back, Esc cancels",
+            ),
+            Kind::Zone => t(
+                "Drag around the zone, or click its corners and press Enter; Backspace takes a corner back, Esc cancels",
+            ),
         };
         let shows = match &self.preview.plan {
             Some(Err(error)) => Some(explain(translator, error)),
@@ -1363,7 +1428,8 @@ impl MapView {
             let drawn = plan.map_or(document, |p| &p.document);
             let shown = preview.as_ref().or(road);
             let terrain = shown.map_or(drawn.terrain(), |p| &p.terrain);
-            self.viewport.update(device, terrain, &stale);
+            self.viewport
+                .update(device, terrain, drawn.surfaces(), &stale);
             upload_water(&mut self.viewport, device, drawn, &stale);
             upload_roads(&mut self.viewport, device, drawn, &stale);
         }
@@ -1371,14 +1437,17 @@ impl MapView {
 
         if let Some(meshes) = road.and_then(|p| p.road_meshes.as_ref()) {
             for (key, _) in document.road_chunks() {
-                self.viewport.set_roads(device, key, None);
+                self.viewport
+                    .set_roads(device, key, None, document.surfaces());
             }
-            self.viewport.set_roads(device, PREVIEW_ROADS, Some(meshes));
+            self.viewport
+                .set_roads(device, PREVIEW_ROADS, Some(meshes), document.surfaces());
             self.roads_previewed = true;
         } else if std::mem::take(&mut self.roads_previewed) {
             let drawn = plan.map_or(document, |p| &p.document);
             let paved = drawn.road_chunks().map(|(key, _)| key).collect();
-            self.viewport.set_roads(device, PREVIEW_ROADS, None);
+            self.viewport
+                .set_roads(device, PREVIEW_ROADS, None, document.surfaces());
             upload_roads(&mut self.viewport, device, drawn, &paved);
         }
 
@@ -1442,10 +1511,12 @@ impl MapView {
         }
         let device = &self.render_state.device;
         if stale.everything {
-            self.viewport.load(device, session.terrain());
-            self.viewport.set_roads(device, PREVIEW_ROADS, None);
-            self.roads_previewed = false;
+            self.viewport
+                .load(device, session.terrain(), session.document().surfaces());
             let document = session.document();
+            self.viewport
+                .set_roads(device, PREVIEW_ROADS, None, document.surfaces());
+            self.roads_previewed = false;
             let wet = document.water().chunks().map(|(key, _)| key).collect();
             upload_water(&mut self.viewport, device, document, &wet);
             let paved = document.road_chunks().map(|(key, _)| key).collect();
@@ -1465,8 +1536,12 @@ impl MapView {
             || !stale.squares.is_empty()
         {
             let document = session.document();
-            self.viewport
-                .update(device, session.terrain(), &stale.chunks);
+            self.viewport.update(
+                device,
+                session.terrain(),
+                document.surfaces(),
+                &stale.chunks,
+            );
             upload_water(&mut self.viewport, device, document, &stale.chunks);
             upload_roads(&mut self.viewport, device, document, &stale.road_chunks);
             // Instances rest on the ground and give way to water, so theirs follow both.
@@ -1735,6 +1810,30 @@ impl MapView {
     }
 }
 
+/// Draws a closed outline in pieces short enough to follow the ground.
+fn outline_on_ground(
+    painter: &egui::Painter,
+    screen: &impl Fn([f64; 2]) -> Option<Pos2>,
+    corners: &[[f64; 2]],
+    stroke: egui::Stroke,
+) {
+    for (a, b) in corners.iter().zip(corners.iter().cycle().skip(1)) {
+        let pieces = ((a[0] - b[0]).hypot(a[1] - b[1]) / 4.0)
+            .ceil()
+            .clamp(1.0, 64.0);
+        let point = |i: u32| {
+            let t = f64::from(i) / pieces;
+            screen([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+        };
+        for i in 0..pieces as u32 {
+            // A piece behind the camera has no place on screen.
+            if let (Some(from), Some(to)) = (point(i), point(i + 1)) {
+                painter.line_segment([from, to], stroke);
+            }
+        }
+    }
+}
+
 fn upload_water(
     viewport: &mut Viewport,
     device: &wgpu::Device,
@@ -1753,7 +1852,8 @@ fn upload_roads(
     chunks: &BTreeSet<ChunkKey>,
 ) {
     for &key in chunks {
-        viewport.set_roads(device, key, document.road_chunk_mesh(key));
+        let meshes = document.road_chunk_mesh(key);
+        viewport.set_roads(device, key, meshes, document.surfaces());
     }
 }
 

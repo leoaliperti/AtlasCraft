@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use atlascraft_core::ChunkKey;
 use atlascraft_core::preview::road_color;
 use atlascraft_core::road_model::mesh::Meshes;
+use atlascraft_core::surface::Surfaces;
 use glam::Vec3;
 use wgpu::util::DeviceExt as _;
 
@@ -42,10 +43,11 @@ pub(crate) fn layout() -> wgpu::VertexBufferLayout<'static> {
 }
 
 /// Every triangle with its own corners, so that edges such as kerbs stay sharp.
-fn vertices(meshes: &Meshes) -> Vec<Vertex> {
+fn vertices(meshes: &Meshes, surfaces: &Surfaces) -> Vec<Vertex> {
     let mut vertices = Vec::new();
-    for (&material, mesh) in &meshes.0 {
-        let color = road_color(material).map(|c| f32::from(c) / 255.0);
+    for ((material, surface), mesh) in &surfaces.over_roads(meshes) {
+        let color = surface.map_or_else(|| road_color(*material), |s| s.color());
+        let color = color.map(|c| f32::from(c) / 255.0);
         for triangle in mesh.indices.as_chunks::<3>().0 {
             let corner = |i: usize| {
                 let position = mesh.positions.get(triangle[i] as usize)?;
@@ -71,8 +73,14 @@ impl Roads {
     }
 
     /// Puts `meshes` in place of the roads of a chunk; none removes them.
-    pub(crate) fn set(&mut self, device: &wgpu::Device, key: ChunkKey, meshes: Option<&Meshes>) {
-        let vertices = meshes.map(vertices).unwrap_or_default();
+    pub(crate) fn set(
+        &mut self,
+        device: &wgpu::Device,
+        key: ChunkKey,
+        meshes: Option<&Meshes>,
+        surfaces: &Surfaces,
+    ) {
+        let vertices = meshes.map_or_else(Vec::new, |meshes| vertices(meshes, surfaces));
         if vertices.is_empty() {
             self.chunks.remove(&key);
             return;

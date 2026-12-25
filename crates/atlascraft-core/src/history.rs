@@ -6,14 +6,16 @@ use std::sync::Arc;
 use atlascraft_roads::graph::{Network, Node, Segment};
 
 use crate::object::Object;
+use crate::places::Places;
 use crate::scatter::{Preset, Stored};
+use crate::surface::SurfaceChunk;
 use crate::terrain::{CHUNK_LEN, Chunk, ChunkKey};
 use crate::water::{Lake, River};
 
 /// Default memory the undo and redo steps may use.
 pub(crate) const DEFAULT_BUDGET: usize = 256 * 1024 * 1024;
 
-/// Painted chunks, objects, water, presets and instance squares to put back; `None` means it did not exist.
+/// The versions to put back of everything a map is made of; `None` means it did not exist.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Step {
     pub(crate) chunks: BTreeMap<ChunkKey, Option<Arc<Chunk>>>,
@@ -24,6 +26,9 @@ pub(crate) struct Step {
     pub(crate) scatter: BTreeMap<(i32, i32), Option<Arc<Vec<Stored>>>>,
     /// The whole road network as it was, if it changed.
     pub(crate) roads: Option<Arc<Network>>,
+    pub(crate) surfaces: BTreeMap<ChunkKey, Option<Arc<SurfaceChunk>>>,
+    /// The start, the bounds and all zones as they were, if any of them changed.
+    pub(crate) places: Option<Arc<Places>>,
 }
 
 impl Step {
@@ -35,6 +40,8 @@ impl Step {
             && self.presets.is_empty()
             && self.scatter.is_empty()
             && self.roads.is_none()
+            && self.surfaces.is_empty()
+            && self.places.is_none()
     }
 }
 
@@ -68,6 +75,16 @@ fn bytes(step: &Step) -> usize {
                 + network.segments().count() * size_of::<Segment>()
         })
         .sum();
+    let surfaces = step.surfaces.values().flatten().count() * CHUNK_LEN;
+    let outline = |points: &[[f64; 2]]| size_of_val(points);
+    let places: usize = step
+        .places
+        .iter()
+        .map(|places| {
+            let zones = places.zones().map(|z| size_of_val(z) + outline(&z.points));
+            zones.sum::<usize>() + places.bounds().map_or(0, outline)
+        })
+        .sum();
     // Assets are shared with the map and the library.
     chunks
         + step.objects.len() * size_of::<(u64, Object)>()
@@ -75,6 +92,8 @@ fn bytes(step: &Step) -> usize {
         + water
         + scatter
         + roads
+        + surfaces
+        + places
         + step.presets.len() * size_of::<(String, Preset)>()
 }
 
@@ -113,6 +132,10 @@ impl History {
             // The group keeps the oldest version of each chunk and object.
             Some(group) => {
                 group.roads = group.roads.take().or(before.roads);
+                group.places = group.places.take().or(before.places);
+                for (key, chunk) in before.surfaces {
+                    group.surfaces.entry(key).or_insert(chunk);
+                }
                 for (key, chunk) in before.chunks {
                     group.chunks.entry(key).or_insert(chunk);
                 }

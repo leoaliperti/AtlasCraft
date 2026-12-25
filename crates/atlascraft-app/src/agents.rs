@@ -33,7 +33,7 @@ const EXPORT: &str = "map_export";
 /// Longest request line.
 const MAX_LINE: usize = 4 * 1024 * 1024;
 /// The tools that only look, which stay usable while the user is asked something.
-const LOOKING: [&str; 13] = [
+const LOOKING: [&str; 14] = [
     "road_list",
     "asset_list",
     "asset_guide",
@@ -42,6 +42,7 @@ const LOOKING: [&str; 13] = [
     "river_list",
     "lake_list",
     "brush_preset_list",
+    "place_list",
     "map_summary",
     "map_heights",
     "render_top",

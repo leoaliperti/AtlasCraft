@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let side = if trees > 0 { 1024 } else { 128 };
     let mut map = demo::document(side, 7);
     plant(&mut map, side, trees)?;
-    viewport.load(&device, map.terrain());
+    viewport.load(&device, map.terrain(), map.surfaces());
     let squares: BTreeSet<_> = map.instance_squares().collect();
     let mut shown = BTreeMap::<_, Vec<_>>::new();
     for (square, instance) in map.instances_in(&squares) {

@@ -5,7 +5,7 @@ use glam::Vec3;
 use atlascraft_roads::mesh::Material;
 
 use crate::terrain::normal_from;
-use crate::{Document, Terrain};
+use crate::{Document, Places, Start, Surface, Surfaces, Terrain, to_world};
 
 /// sRGB colour of the empty map, which becomes sea.
 pub const SEA_COLOR: [u8; 3] = [24, 52, 84];
@@ -64,9 +64,22 @@ pub fn surface_color(height: f32, normal: Vec3) -> [u8; 3] {
     if height >= 0.0 {
         color = [0, 1, 2].map(|i| color[i] + ([128.0, 120.0, 112.0][i] - color[i]) * rock);
     }
+    lit(color, normal)
+}
+
+/// A colour with the light of the pictures, from the north-west, on a surface with `normal`.
+fn lit(color: [f32; 3], normal: Vec3) -> [u8; 3] {
     let sun = Vec3::new(-1.0, 1.4, -1.0).normalize();
     let light = 0.45 + 0.75 * normal.dot(sun).max(0.0);
     color.map(|c| (c * light).clamp(0.0, 255.0) as u8)
+}
+
+/// [`surface_color`] of ground that may be painted.
+pub fn ground_color(height: f32, normal: Vec3, painted: Option<Surface>) -> [u8; 3] {
+    match painted {
+        Some(surface) => lit(surface.color().map(f32::from), normal),
+        None => surface_color(height, normal),
+    }
 }
 
 /// The map seen from straight above, between the world positions `min` and `max` (`[x, z]`,
@@ -78,6 +91,7 @@ pub fn top_down(
     width: u32,
     height: u32,
     water: Option<&Terrain>,
+    surfaces: Option<&Surfaces>,
 ) -> Picture {
     let cell = f64::from(terrain.cell_size());
     let scale = [
@@ -101,7 +115,7 @@ pub fn top_down(
                 );
                 match water.and_then(|w| w.sample(ix, iz)) {
                     Some(level) if level > h => water_color(level - h),
-                    _ => surface_color(h, normal),
+                    _ => ground_color(h, normal, surfaces.and_then(|s| s.sample(ix, iz))),
                 }
             });
             rgb.extend(color);
@@ -134,20 +148,75 @@ pub fn road_color(material: Material) -> [u8; 3] {
 /// surfaces cover lower ones.
 pub fn draw_roads(picture: &mut Picture, min: [f64; 2], max: [f64; 2], document: &Document) {
     let mut triangles = Vec::new();
-    for (&material, mesh) in &document.road_geometry().meshes.0 {
+    let parts = document
+        .surfaces()
+        .over_roads(&document.road_geometry().meshes);
+    for ((material, paint), mesh) in &parts {
+        let color = paint.map_or_else(|| road_color(*material), Surface::color);
         for triangle in mesh.indices.as_chunks::<3>().0 {
             let [a, b, c] = triangle.map(|i| mesh.positions.get(i as usize).copied());
             let (Some(a), Some(b), Some(c)) = (a, b, c) else {
                 continue;
             };
-            triangles.push((a[1] + b[1] + c[1], material, [a, b, c]));
+            triangles.push((a[1] + b[1] + c[1], color, [a, b, c]));
         }
     }
     // Paint lies 2 cm over its road, so it stays on top of it.
     triangles.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (_, material, corners) in triangles {
+    for (_, color, corners) in triangles {
         let polygon = corners.map(|p| [p[0] as f32, p[2] as f32]);
-        fill_polygon(picture, min, max, &polygon, road_color(material), 255);
+        fill_polygon(picture, min, max, &polygon, color, 255);
+    }
+}
+
+/// sRGB colours of the outlines of zones and bounds, and of the start.
+pub const ZONE_COLOR: [u8; 3] = [255, 214, 64];
+pub const BOUNDS_COLOR: [u8; 3] = [255, 84, 64];
+pub const START_COLOR: [u8; 3] = [72, 232, 120];
+
+/// Metres from the tail to the tip of the arrow that shows the start.
+const START_LENGTH: f64 = 6.0;
+
+/// The arrow that shows a start, as corners `[x, z]`: it points where play starts looking.
+pub fn start_arrow(start: Start) -> [[f64; 2]; 4] {
+    let half = START_LENGTH as f32 / 2.0;
+    [
+        [0.0, half],
+        [-half * 0.7, -half],
+        [0.0, -half * 0.5],
+        [half * 0.7, -half],
+    ]
+    .map(|local| to_world(start.position, start.yaw, local))
+}
+
+/// Draws the bounds, the zones with their ids and the start on a picture made by [`top_down`] for
+/// the same area.
+pub fn draw_places(picture: &mut Picture, min: [f64; 2], max: [f64; 2], places: &Places) {
+    let scale = [
+        f64::from(picture.width) / (max[0] - min[0]),
+        f64::from(picture.height) / (max[1] - min[1]),
+    ];
+    let pixel = |p: [f64; 2]| [0, 1].map(|a| (p[a] - min[a]) * scale[a]);
+    for zone in places.zones() {
+        let corners: Vec<_> = zone.points.iter().map(|p| pixel(*p)).collect();
+        outline(picture, &corners, ZONE_COLOR);
+    }
+    if let Some(bounds) = places.bounds() {
+        let corners: Vec<_> = bounds.iter().map(|p| pixel(*p)).collect();
+        outline(picture, &corners, BOUNDS_COLOR);
+    }
+    for zone in places.zones() {
+        let count = zone.points.len() as f64;
+        let sum = zone
+            .points
+            .iter()
+            .fold([0.0; 2], |s, p| [s[0] + p[0], s[1] + p[1]]);
+        let [x, y] = pixel(sum.map(|v| v / count));
+        label(picture, x as i64, y as i64, &zone.id.to_string());
+    }
+    if let Some(start) = places.start() {
+        let arrow = start_arrow(start).map(|p| p.map(|c| c as f32));
+        draw_footprint(picture, min, max, &arrow, START_COLOR);
     }
 }
 
@@ -168,10 +237,13 @@ pub fn draw_footprint(
         .iter()
         .map(|p| [0, 1].map(|a| (f64::from(p[a]) - min[a]) * scale[a]))
         .collect();
-    let edges = || points.iter().zip(points.iter().cycle().skip(1));
     fill_polygon(picture, min, max, polygon, color, 220);
-    let dark = color.map(|c| c / 3);
-    for (a, b) in edges() {
+    outline(picture, &points, color.map(|c| c / 3));
+}
+
+/// Draws the edges between corners given in pixels.
+fn outline(picture: &mut Picture, points: &[[f64; 2]], color: [u8; 3]) {
+    for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
         let length = (b[0] - a[0]).abs().max((b[1] - a[1]).abs());
         // Far longer than the picture only if the polygon is mostly outside it.
         let steps = length.ceil().clamp(1.0, 8192.0) as u32;
@@ -179,7 +251,7 @@ pub fn draw_footprint(
             let t = f64::from(i) / f64::from(steps);
             let x = a[0] + (b[0] - a[0]) * t;
             let y = a[1] + (b[1] - a[1]) * t;
-            blend(picture, x.floor() as i64, y.floor() as i64, dark, 255);
+            blend(picture, x.floor() as i64, y.floor() as i64, color, 255);
         }
     }
 }
@@ -316,7 +388,7 @@ mod tests {
     #[test]
     fn land_and_empty_sea_appear_where_they_are() {
         let terrain = demo::hills(64, 3);
-        let picture = top_down(&terrain, [0.0, 0.0], [128.0, 64.0], 128, 64, None);
+        let picture = top_down(&terrain, [0.0, 0.0], [128.0, 64.0], 128, 64, None, None);
         assert_eq!(picture.rgb.len(), 128 * 64 * 3);
         let pixel = |x: usize, y: usize| picture.rgb.get((y * 128 + x) * 3..(y * 128 + x) * 3 + 3);
         // Away from grid lines and labels: the east half was never painted.

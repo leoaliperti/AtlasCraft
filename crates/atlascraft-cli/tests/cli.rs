@@ -485,4 +485,57 @@ mod tests {
         assert_eq!(data(11)["instances"], 0);
         assert_eq!(data(11)["rivers"], 1);
     }
+
+    #[test]
+    fn an_agent_paints_surfaces_and_marks_places_through_the_tools() {
+        let base = folders("places");
+        let field = json!([[-20, -20], [20, -20], [20, 20], [-20, 20]]);
+        let results = mcp(
+            &base,
+            &[
+                (
+                    "brush_stroke",
+                    json!({"mode": "flatten", "height": 5, "radius": 60, "points": [[0, 0]]}),
+                ),
+                (
+                    "surface_paint",
+                    json!({"surface": "mud", "radius": 3, "points": [[0, 0], [10, 0]]}),
+                ),
+                ("start_set", json!({"position": [1, 2], "yaw": 90})),
+                (
+                    "batch",
+                    json!({"commands": [
+                        {"type": "bounds_set", "points": field},
+                        {"type": "zone_add", "name": "Field", "points": field},
+                    ]}),
+                ),
+                // Refused: the outline crosses itself.
+                (
+                    "zone_add",
+                    json!({"name": "Knot", "points": [[0, 0], [9, 9], [9, 0], [0, 9]]}),
+                ),
+                ("map_save", json!({"path": "field.atlas"})),
+                ("map_open", json!({"path": "field.atlas"})),
+                ("place_list", json!({})),
+                ("map_summary", json!({})),
+                ("undo", json!({})),
+                ("render_top", json!({"size": 64})),
+            ],
+        );
+        assert_eq!(data(&results[1])["surfaces_changed"], json!(true));
+        let zone = data(&results[3])["new_zones"][0].clone();
+        assert!(failed(&results[4]) && results[4].to_string().contains("cross"));
+        let places = data(&results[7]);
+        assert_eq!(
+            places["start"],
+            json!({"position": [1.0, 2.0], "yaw": 90.0})
+        );
+        assert_eq!(places["bounds"].as_array().unwrap().len(), 4);
+        assert_eq!(places["zones"][0]["name"], "Field");
+        assert_eq!(places["zones"][0]["id"], zone);
+        let mud = data(&results[8])["painted_surfaces_m2"]["mud"].clone();
+        assert!((80.0..100.0).contains(&mud.as_f64().unwrap()), "{mud}");
+        assert!(failed(&results[9]), "a loaded map has no history");
+        assert_eq!(results[10]["content"][0]["mimeType"], "image/png");
+    }
 }

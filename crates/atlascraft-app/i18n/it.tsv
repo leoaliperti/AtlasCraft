@@ -337,3 +337,30 @@
 	Shape the map together	Modellate la mappa insieme
 	Describe what you want, such as a hill with a lake or a road to the coast, and the agent builds it with you.	Descrivi ciò che vuoi, come una collina con un lago o una strada verso la costa, e l’agent lo costruisce con te.
 	Enter to send, Shift+Enter for a new line	Invio per inviare, Maiusc+Invio per andare a capo
+	Surface	Fondo
+	Start point	Punto di partenza
+	Map bounds	Confini della mappa
+	Zone	Zona
+	None (erase)	Nessuno (cancella)
+	Asphalt	Asfalto
+	Broken asphalt	Asfalto rotto
+	Grass	Erba
+	Gravel	Ghiaia
+	Mud	Fango
+	Slippery	Scivoloso
+	New zone	Nuova zona
+	Remove start point	Togli il punto di partenza
+	Remove bounds	Togli i confini
+	Delete zone	Elimina la zona
+	Could not change the place	Impossibile modificare il luogo
+	The outline has too few or too many corners	Il contorno ha troppi o troppo pochi angoli
+	The outline crosses or touches itself, or is too small	Il contorno si incrocia o si tocca, oppure è troppo piccolo
+	A zone name is 1 to 64 characters	Il nome di una zona ha da 1 a 64 caratteri
+	The map cannot hold more zones	La mappa non può contenere altre zone
+	That zone no longer exists	Quella zona non esiste più
+	The map has no start	La mappa non ha un punto di partenza
+	The map has no bounds	La mappa non ha confini
+	Click where play starts, or drag from there towards where it faces	Clicca dove si comincia a giocare, o trascina da lì verso la direzione in cui si guarda
+	Drag around the playable area, or click its corners and press Enter; Backspace takes a corner back, Esc cancels	Trascina intorno all’area di gioco, o clicca i suoi angoli e premi Invio; Backspace toglie un angolo, Esc annulla
+	Drag around the zone, or click its corners and press Enter; Backspace takes a corner back, Esc cancels	Trascina intorno alla zona, o clicca i suoi angoli e premi Invio; Backspace toglie un angolo, Esc annulla
+	Drag to paint the ground and the roads; [ and ] change the radius, Esc cancels	Trascina per dipingere il terreno e le strade; [ e ] cambiano il raggio, Esc annulla

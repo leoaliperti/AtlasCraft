@@ -55,14 +55,15 @@ enum Action {
     /// brush_preset_create, brush_preset_delete, brush_paint, scatter_erase, road_draw,
     /// road_insert_node, road_move_node, road_delete_node, road_delete_segment,
     /// road_set_segment, road_set_node, road_roundabout, road_roundabout_remove, road_settings,
-    /// begin_group,
-    /// end_group, rollback_group, undo, redo. Nothing is saved unless every command succeeds.
+    /// surface_paint, surface_erase, start_set, start_remove, bounds_set, bounds_remove, zone_add,
+    /// zone_set, zone_delete, begin_group, end_group, rollback_group, undo, redo. Nothing is saved unless every command succeeds.
     Run(RunArgs),
     /// Export a project for a game engine.
     ///
     /// unity writes RAW16 terrain tiles, splatmaps, GLB models and a C# importer; unreal writes a
     /// Landscape heightmap, weightmaps, GLB models and a Python importer; glb writes the whole map
-    /// as one map.glb.
+    /// as one map.glb. The manifests for Unity and Unreal also hold the centre line and width of
+    /// every road, the painted surfaces, the start, the bounds and the zones.
     Export(ExportArgs),
 }
 

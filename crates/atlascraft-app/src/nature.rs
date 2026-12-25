@@ -1,9 +1,11 @@
-//! The river, lake, forest and programmable brush tools: what the pointer and keys draw, and
-//! the commands that drawing stands for. Nothing changes the map until it is confirmed; until
+//! The river, lake, forest, programmable brush, surface and place tools: what the pointer and
+//! keys draw, and the commands that drawing stands for. Nothing changes the map until it is confirmed; until
 //! then the same commands are tried on a copy of the map to show their result.
 
+use atlascraft_core::places::MAX_CORNERS;
 use atlascraft_core::road_model::graph::RoadError;
 use atlascraft_core::scatter::{DENSITY_RANGE, builtin_presets};
+use atlascraft_core::surface::Surface;
 use atlascraft_core::{Command, CommandError, Document, Preset, water::LakeProblem};
 
 use crate::i18n::Translator;
@@ -14,7 +16,7 @@ const FINISH_DISTANCE: f64 = 1.5;
 /// Longest name a preset may have.
 const NAME_LENGTH: usize = 64;
 
-/// The tools that draw water or roads, or scatter instances.
+/// The tools that draw water, roads or outlines, scatter instances, or paint surfaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     River,
@@ -23,12 +25,25 @@ pub enum Kind {
     Brush,
     Road,
     Path,
+    /// What the ground and the roads are covered with.
+    Surface,
+    /// Where play starts.
+    Start,
+    /// The outline of the playable area.
+    Bounds,
+    /// The outline of a named zone.
+    Zone,
 }
 
 impl Kind {
-    /// Whether it draws a line that is confirmed: a river, road or path.
+    /// Whether it draws a line that is confirmed: a river, road, path or outline.
     pub fn is_line(self) -> bool {
-        matches!(self, Self::River | Self::Road | Self::Path)
+        matches!(self, Self::River | Self::Road | Self::Path) || self.is_outline()
+    }
+
+    /// Whether its line goes around an area and closes itself.
+    pub fn is_outline(self) -> bool {
+        matches!(self, Self::Bounds | Self::Zone)
     }
 }
 
@@ -47,6 +62,60 @@ pub struct Settings {
     /// The preset of the programmable brush.
     pub preset: String,
     pub way: way::Settings,
+    /// The surface to paint; `None` takes the paint off.
+    pub surface: Option<Surface>,
+    pub surface_radius: f64,
+    pub zone: ZoneChoice,
+}
+
+/// The zone the zone tool works on.
+#[derive(Clone, Debug, Default)]
+pub struct ZoneChoice {
+    /// The zone whose outline is drawn again; `None` draws a new one.
+    pub id: Option<u64>,
+    /// The name as it is being typed.
+    pub name: String,
+    /// The name the map had when it was last read.
+    read: String,
+}
+
+impl ZoneChoice {
+    /// Follows the map, and returns the command that gives the chosen zone the name typed for
+    /// it. `typing` says that the name is still being typed; `word` starts the names of new
+    /// zones.
+    pub fn update(&mut self, document: &Document, typing: bool, word: &str) -> Option<Command> {
+        let places = document.places();
+        let Some(zone) = self.id.and_then(|id| places.zone(id)) else {
+            // The zone was deleted or undone, or none is chosen.
+            let left = self.id.take().is_some();
+            let taken = |name: &str| places.zones().any(|zone| zone.name == name);
+            if left || (!typing && (self.name.trim().is_empty() || taken(&self.name))) {
+                let mut number = 1;
+                while taken(&format!("{word} {number}")) {
+                    number += 1;
+                }
+                self.name = format!("{word} {number}");
+            }
+            self.read.clear();
+            return None;
+        };
+        if self.read != zone.name {
+            self.read.clone_from(&zone.name);
+            self.name.clone_from(&zone.name);
+            return None;
+        }
+        if typing || self.name == self.read {
+            return None;
+        }
+        let name = self.name.trim().to_owned();
+        // Whatever the map makes of it, the field shows the name of the map again.
+        self.read.clear();
+        (!name.is_empty()).then_some(Command::ZoneSet {
+            id: zone.id,
+            name: Some(name),
+            points: None,
+        })
+    }
 }
 
 impl Default for Settings {
@@ -62,8 +131,25 @@ impl Default for Settings {
             forest,
             density,
             way: way::Settings::default(),
+            surface: Some(Surface::BrokenAsphalt),
+            surface_radius: 4.0,
+            zone: ZoneChoice::default(),
         }
     }
+}
+
+/// The name of a surface as the user sees it; `None` is the one that takes paint off.
+pub fn surface_label(translator: &Translator, surface: Option<Surface>) -> String {
+    let name = match surface {
+        None => translator.t("None (erase)"),
+        Some(Surface::Asphalt) => translator.t("Asphalt"),
+        Some(Surface::BrokenAsphalt) => translator.t("Broken asphalt"),
+        Some(Surface::Grass) => translator.t("Grass"),
+        Some(Surface::Gravel) => translator.t("Gravel"),
+        Some(Surface::Mud) => translator.t("Mud"),
+        Some(Surface::Slippery) => translator.t("Slippery"),
+    };
+    name.to_owned()
 }
 
 /// The name of a preset as the user sees it.
@@ -170,6 +256,13 @@ pub fn explain(translator: &Translator, error: &CommandError) -> String {
         ),
         CommandError::TooManyPresets => t("The map cannot hold more brushes"),
         CommandError::UnknownPreset(name) => format!("{}: {name}", t("There is no such brush")),
+        CommandError::OutlineCorners => t("The outline has too few or too many corners"),
+        CommandError::OutlineShape => t("The outline crosses or touches itself, or is too small"),
+        CommandError::ZoneName => t("A zone name is 1 to 64 characters"),
+        CommandError::TooManyZones => t("The map cannot hold more zones"),
+        CommandError::UnknownZone(_) => t("That zone no longer exists"),
+        CommandError::NoStart => t("The map has no start"),
+        CommandError::NoBounds => t("The map has no bounds"),
     }
 }
 
@@ -375,6 +468,60 @@ impl Drawing {
                     }]
                 })
             }
+            Kind::Surface => {
+                // Until the button goes down, what a click would do.
+                let points = if self.freehand.is_empty() {
+                    hover.map_or_else(Vec::new, |at| vec![at])
+                } else {
+                    self.freehand.clone()
+                };
+                if points.is_empty() {
+                    return Vec::new();
+                }
+                let radius = settings.surface_radius;
+                vec![match settings.surface {
+                    Some(surface) => Command::SurfacePaint {
+                        surface,
+                        points,
+                        radius,
+                    },
+                    None => Command::SurfaceErase { points, radius },
+                }]
+            }
+            Kind::Start => {
+                let Some(&position) = self.freehand.first() else {
+                    return Vec::new();
+                };
+                // A click keeps the direction; a drag points it.
+                let old = document.places().start().map_or(0.0, |start| start.yaw);
+                let yaw = self
+                    .freehand
+                    .last()
+                    .map(|to| [to[0] - position[0], to[1] - position[1]])
+                    .filter(|d| d[0] != 0.0 || d[1] != 0.0)
+                    .map_or(old, |d| {
+                        d[0].atan2(d[1]).to_degrees().round().rem_euclid(360.0)
+                    });
+                vec![Command::StartSet { position, yaw }]
+            }
+            Kind::Bounds | Kind::Zone => {
+                let points = self.line(kind, settings, hover);
+                if points.len() < 3 {
+                    return Vec::new();
+                }
+                vec![match (kind, settings.zone.id) {
+                    (Kind::Bounds, _) => Command::BoundsSet { points },
+                    (_, Some(id)) => Command::ZoneSet {
+                        id,
+                        name: None,
+                        points: Some(points),
+                    },
+                    (_, None) => Command::ZoneAdd {
+                        name: settings.zone.name.trim().to_owned(),
+                        points,
+                    },
+                }]
+            }
             Kind::Forest | Kind::Brush => {
                 // Until the button goes down, what a click would do.
                 let points = if self.freehand.is_empty() {
@@ -419,10 +566,32 @@ impl Drawing {
     }
 }
 
+/// A freehand line around an area, which ends near where it began: its corners, each once.
+fn around(freehand: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    /// Metres between the ends of a line under which they are one corner.
+    const GAP: f64 = 6.0;
+    let mut tolerance = 1.0;
+    loop {
+        let mut corners = simplify(freehand, tolerance);
+        if let (Some(&first), Some(&last)) = (corners.first(), corners.last())
+            && corners.len() > 3
+            && distance(first, last) < GAP
+        {
+            corners.pop();
+        }
+        if corners.len() <= MAX_CORNERS {
+            return corners;
+        }
+        tolerance *= 2.0;
+    }
+}
+
 /// A freehand line as the tool keeps it.
 fn shaped(kind: Kind, settings: &Settings, freehand: &[[f64; 2]]) -> Vec<[f64; 2]> {
     if kind == Kind::River {
         simplify(freehand, (settings.river_width / 4.0).max(1.5))
+    } else if kind.is_outline() {
+        around(freehand)
     } else {
         way::clean(kind, &settings.way, freehand)
     }
@@ -474,6 +643,13 @@ mod tests {
             CommandError::UnknownPreset("a".into()),
             CommandError::PaintTooLarge,
             CommandError::TooManyInstances,
+            CommandError::OutlineCorners,
+            CommandError::OutlineShape,
+            CommandError::ZoneName,
+            CommandError::TooManyZones,
+            CommandError::UnknownZone(1),
+            CommandError::NoStart,
+            CommandError::NoBounds,
             CommandError::Road(RoadError::UnknownNode),
             CommandError::Road(RoadError::ArmsTooClose),
             CommandError::Road(RoadError::Invalid("stroke adds no road")),
@@ -536,6 +712,67 @@ mod tests {
         assert!((3..6).contains(&line.len()), "{line:?}");
         assert_eq!(line.first(), Some(&[0.0, 0.0]));
         assert_eq!(line.last(), Some(&[60.0, 30.3]));
+    }
+
+    #[test]
+    fn places_are_dragged_onto_the_map_and_a_zone_is_renamed_by_typing() {
+        let mut document = Document::default();
+        let mut settings = Settings::default();
+        let mut drawing = Drawing::default();
+        // Every metre of a square loop that ends a little short of where it began.
+        let loop_around = |drawing: &mut Drawing| {
+            drawing.press([0.0, 0.0]);
+            for (dx, dz, x, z) in [(1, 0, 0, 0), (0, 1, 40, 0), (-1, 0, 40, 40), (0, -1, 0, 40)] {
+                for i in 1..=(if dz == -1 { 37 } else { 40 }) {
+                    drawing.move_to([f64::from(x + dx * i), f64::from(z + dz * i)], true);
+                }
+            }
+        };
+        let finish = |drawing: &mut Drawing, document: &mut Document, kind, settings: &_| {
+            assert!(drawing.release(kind, settings));
+            for command in drawing.commands(kind, settings, document, None) {
+                assert_eq!(document.execute(&command).map(|_| ()), Ok(()));
+            }
+            drawing.applied();
+        };
+        assert_eq!(settings.zone.update(&document, false, "Zone"), None);
+        loop_around(&mut drawing);
+        finish(&mut drawing, &mut document, Kind::Zone, &settings);
+        loop_around(&mut drawing);
+        finish(&mut drawing, &mut document, Kind::Bounds, &settings);
+        assert_eq!(document.places().bounds().map(<[_]>::len), Some(4));
+        let first = document.places().zone_at([20.0, 20.0]).cloned();
+        let Some(zone) = first else {
+            panic!("no zone was made");
+        };
+        assert_eq!((zone.name.as_str(), zone.points.len()), ("Zone 1", 4));
+
+        // The next one gets a free name; choosing the first loads its name to be changed.
+        assert_eq!(settings.zone.update(&document, false, "Zone"), None);
+        assert_eq!(settings.zone.name, "Zone 2");
+        settings.zone.id = Some(zone.id);
+        assert_eq!(settings.zone.update(&document, false, "Zone"), None);
+        assert_eq!(settings.zone.name, "Zone 1");
+        settings.zone.name = "Old mill ".to_owned();
+        assert_eq!(settings.zone.update(&document, true, "Zone"), None);
+        let Some(rename) = settings.zone.update(&document, false, "Zone") else {
+            panic!("the new name was dropped");
+        };
+        assert!(document.execute(&rename).is_ok());
+        assert_eq!(settings.zone.update(&document, false, "Zone"), None);
+        assert_eq!(settings.zone.name, "Old mill");
+
+        // Dragging points the start; a click moves it without turning it.
+        drawing.press([5.0, 5.0]);
+        drawing.move_to([15.0, 5.0], true);
+        let commands = drawing.commands(Kind::Start, &settings, &document, None);
+        assert!(commands.iter().all(|c| document.execute(c).is_ok()));
+        drawing.applied();
+        drawing.press([8.0, 8.0]);
+        let commands = drawing.commands(Kind::Start, &settings, &document, None);
+        assert!(commands.iter().all(|c| document.execute(c).is_ok()));
+        let start = document.places().start().map(|s| (s.position, s.yaw));
+        assert_eq!(start, Some(([8.0, 8.0], 90.0)));
     }
 
     #[test]

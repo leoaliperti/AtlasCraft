@@ -547,6 +547,25 @@ mod tests {
         assert_eq!(session.agent_area(), area);
         session.keep_agent_changes();
         assert_eq!(session.agent_area(), None);
+
+        session.set_agent(true);
+        for command in [
+            Command::SurfacePaint {
+                surface: atlascraft_core::surface::Surface::Mud,
+                points: vec![[300.0, 0.0]],
+                radius: 4.0,
+            },
+            Command::StartSet {
+                position: [500.0, 0.0],
+                yaw: 0.0,
+            },
+        ] {
+            assert!(session.edit(&command).is_ok());
+        }
+        session.set_agent(false);
+        let area = session.agent_area();
+        let marks = |at| area.is_some_and(|a| a.contains(at));
+        assert!(marks([300.0, 0.0]) && marks([500.0, 0.0]) && !marks([20.0, 0.0]));
     }
 
     #[test]

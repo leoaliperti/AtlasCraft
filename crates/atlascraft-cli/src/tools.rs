@@ -38,6 +38,12 @@ it, so switchbacks need enough length: draw them as a zigzag with legs at least 
 Rivers, lakes and the sea are crossed on bridges. Check warnings after road edits: they say \
 what could not be done as asked.
 
+Surfaces: surface_paint covers ground and roads with asphalt, broken_asphalt, grass, gravel, mud or \
+slippery, without changing their shape; surface_erase takes that off. Places: start_set says where \
+play starts, bounds_set how far it reaches, zone_add names an area; place_list gives them back. \
+They are data for the game: the exports for Unity and Unreal hold them, with the centre line and \
+width of every road.
+
 Workflow: map_new or map_open, then brush_stroke, object_place or batch, check with render_top, render_view, \
 map_summary and map_heights, then map_save. Changes are only kept on disk by map_save.
 
@@ -295,7 +301,7 @@ fn road_tools() -> Vec<Value> {
         tool(
             "road_list",
             "List roads",
-            "The road network: nodes (id, position, height, level, fixed elevation, corner, sidewalks, roundabout, segments meeting there), segments (id, end nodes a and b, lanes or path width, level, length, heights at the ends and steepest grade in percent), the settings and the warnings.",
+            "The road network: nodes (id, position, height, level, fixed elevation, corner, sidewalks, roundabout, segments meeting there), roads (whole roads across junctions: segments, width in metres, length, whether closed), segments (id, end nodes a and b, lanes or path width, level, length, heights at the ends and steepest grade in percent), the settings and the warnings.",
             object(
                 json!({
                     "min_x": {"type": "number", "description": "West edge, metres. Give all four edges or none."},
@@ -323,6 +329,119 @@ fn road_tools() -> Vec<Value> {
                 &[],
             ),
             Effect::Edits,
+        ),
+    ]
+}
+
+/// The surface and place command types a batch may hold.
+const GAME_COMMANDS: [&str; 9] = [
+    "surface_paint",
+    "surface_erase",
+    "start_set",
+    "start_remove",
+    "bounds_set",
+    "bounds_remove",
+    "zone_add",
+    "zone_set",
+    "zone_delete",
+];
+
+/// The properties of the surface and place commands, shared by their tools and `batch`.
+fn game_properties() -> Value {
+    let (low, high) = atlascraft_core::RADIUS_RANGE;
+    json!({
+        "surface": {"type": "string", "enum": atlascraft_core::Surface::ALL.map(atlascraft_core::Surface::name),
+            "description": "surface_paint: what covers the ground."},
+        "points": line("[x, z] world positions in metres. Surfaces: the line the round brush follows. Bounds and zones: the corners of the outline, 3 to 512, without repeating the first; it must not cross itself."),
+        "radius": {"type": "number", "minimum": low, "maximum": high, "description": "Surfaces: metres around the line."},
+        "position": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "Start: [x, z] in metres."},
+        "yaw": {"type": "number", "description": "Start: where play looks at first, in degrees: 0 south (+Z), 90 east (+X), 180 north, 270 west. Default 0."},
+        "id": {"type": "integer", "minimum": 1, "description": "Zone id, from zone_add or place_list."},
+        "name": {"type": "string", "description": "Zone: 1 to 64 characters, shown to players if the game does so."},
+    })
+}
+
+fn game_tools() -> Vec<Value> {
+    let only = |names: &[&str]| pick(game_properties(), names);
+    let edit = |name, title, text, fields: &[&str], needed: &[&str]| {
+        tool(
+            name,
+            title,
+            text,
+            object(only(fields), needed),
+            Effect::Edits,
+        )
+    };
+    vec![
+        edit(
+            "surface_paint",
+            "Paint surface",
+            "Cover the ground and the roads within radius of a line with a surface (one undo step). Heights stay. Each terrain sample has one surface; the last paint wins. Where nothing is painted the game decides, usually asphalt on roads and the natural ground elsewhere.",
+            &["surface", "points", "radius"],
+            &["surface", "points", "radius"],
+        ),
+        edit(
+            "surface_erase",
+            "Erase surface",
+            "Take the painted surface off the ground and the roads within radius of a line (one undo step).",
+            &["points", "radius"],
+            &["points", "radius"],
+        ),
+        edit(
+            "start_set",
+            "Set start",
+            "Set where play starts and where it looks, replacing an earlier start (one undo step).",
+            &["position", "yaw"],
+            &["position"],
+        ),
+        edit(
+            "start_remove",
+            "Remove start",
+            "Remove the start.",
+            &[],
+            &[],
+        ),
+        edit(
+            "bounds_set",
+            "Set bounds",
+            "Set the outline that play should stay inside, replacing an earlier one (one undo step). The Unreal importer builds invisible walls along it.",
+            &["points"],
+            &["points"],
+        ),
+        edit(
+            "bounds_remove",
+            "Remove bounds",
+            "Remove the bounds.",
+            &[],
+            &[],
+        ),
+        edit(
+            "zone_add",
+            "Add zone",
+            "Give an area a name (one undo step). Zones may overlap and share names. Returns its id in new_zones.",
+            &["name", "points"],
+            &["name", "points"],
+        ),
+        edit(
+            "zone_set",
+            "Change zone",
+            "Change the name or the outline of a zone (one undo step). What is not given stays.",
+            &["id", "name", "points"],
+            &["id"],
+        ),
+        edit(
+            "zone_delete",
+            "Delete zone",
+            "Delete a zone.",
+            &["id"],
+            &["id"],
+        ),
+        tool(
+            "place_list",
+            "List places",
+            "The start (position and yaw), the bounds and the zones (id, name, corners), null or empty where there are none.",
+            object(json!({}), &[]),
+            Effect::ReadOnly,
         ),
     ]
 }
@@ -355,12 +474,18 @@ fn batch_schema() -> Value {
             }
         }
     }
+    if let (Some(all), Value::Object(more)) = (properties.as_object_mut(), game_properties()) {
+        for (name, schema) in more {
+            all.entry(name).or_insert(schema);
+        }
+    }
     properties["type"] = json!({"type": "string",
         "enum": ["stroke", "object_place", "object_move", "object_rotate", "object_delete",
             "river_add", "river_delete", "lake_add", "lake_delete", "brush_paint", "scatter_erase"],
-        "description": "stroke needs mode, points, radius, hardness, shape, strength. object_place needs asset and position (yaw, adapt_terrain optional). object_move needs id and position (yaw optional), object_rotate id and yaw, object_delete id. river_add needs points, width, depth; lake_add point and level; river_delete and lake_delete id; brush_paint preset, points, radius (seed optional); scatter_erase points and radius (preset optional). road_draw, road_set_segment, road_set_node, road_insert_node, road_move_node, road_delete_node, road_delete_segment and road_settings take the fields of road_draw, road_edit and road_settings; road_roundabout node and radius, road_roundabout_remove node."});
+        "description": "stroke needs mode, points, radius, hardness, shape, strength. object_place needs asset and position (yaw, adapt_terrain optional). object_move needs id and position (yaw optional), object_rotate id and yaw, object_delete id. river_add needs points, width, depth; lake_add point and level; river_delete and lake_delete id; brush_paint preset, points, radius (seed optional); scatter_erase points and radius (preset optional). road_draw, road_set_segment, road_set_node, road_insert_node, road_move_node, road_delete_node, road_delete_segment and road_settings take the fields of road_draw, road_edit and road_settings; road_roundabout node and radius, road_roundabout_remove node. Surface, start, bounds and zone commands take the fields of the tools of the same name."});
     if let Some(types) = properties["type"]["enum"].as_array_mut() {
         types.extend(ROAD_COMMANDS.map(Value::from));
+        types.extend(GAME_COMMANDS.map(Value::from));
     }
     properties["continues"] = json!({"type": "boolean", "description": "Stroke only: goes on from the previous command, a stroke with the same brush. Default false."});
     let items = object(properties, &["type"]);
@@ -433,7 +558,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "map_export",
             "Export map",
-            "Export the map for a game engine into a folder inside a write root. unity: RAW16 terrain tiles, splatmaps, GLB models, manifest.json and a C# editor importer (needs the glTFast package). unreal: Landscape heightmap and weightmaps, GLB models, manifest.json and a Python editor script (the Landscape itself is imported by hand, see README.txt). glb: the whole map as one map.glb.",
+            "Export the map for a game engine into a folder inside a write root. unity: RAW16 terrain tiles, splatmaps, GLB models, manifest.json and a C# editor importer (needs the glTFast package). unreal: Landscape heightmap and weightmaps, GLB models, manifest.json and a Python editor script. Both manifests also hold road centre lines and widths, painted surfaces, start, bounds and zones. glb: the whole map as one map.glb.",
             object(
                 json!({
                     "format": {"type": "string", "enum": ["unity", "unreal", "glb"], "description": "What to export for."},
@@ -448,7 +573,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "map_summary",
             "Map summary",
-            "Cell size, file, unsaved changes, painted extent in X/Z (metres), land and underwater area (square metres), lowest and highest height and one position that has the highest (the first found if several do).",
+            "Cell size, file, unsaved changes, painted extent in X/Z (metres), land and underwater area (square metres), painted surfaces, lowest and highest height and one position that has the highest (the first found if several do).",
             object(json!({}), &[]),
             Effect::ReadOnly,
         ),
@@ -479,7 +604,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "batch",
             "Batch of commands",
-            "Apply several terrain, object, water, painting and road commands as one undo step. If any is refused, none is applied.",
+            "Apply several terrain, object, water, painting, road, surface and place commands as one undo step. If any is refused, none is applied.",
             batch_schema(),
             Effect::Edits,
         ),
@@ -674,7 +799,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "render_top",
             "Top-down picture",
-            "A PNG of the map from straight above, shaded by height and slope (sand at the shore, then green, brown, grey, white above 150 m; blue is water, dark blue is empty sea). Roads, rivers, lakes, painted instances (dots) and objects are drawn. +X is right, +Z is down; grid lines are labelled with world coordinates. By default it frames everything painted.",
+            "A PNG of the map from straight above, shaded by height and slope (sand at the shore, then green, brown, grey, white above 150 m; blue is water, dark blue is empty sea). Painted surfaces, roads, rivers, lakes, painted instances (dots) and objects are drawn, with the bounds (red), the zones (yellow, with their ids) and the start (green arrow). +X is right, +Z is down; grid lines are labelled with world coordinates. By default it frames everything painted.",
             object(
                 json!({
                     "min_x": number("West edge, metres. Give all four edges or none."),
@@ -705,6 +830,7 @@ pub fn definitions() -> Vec<Value> {
         ),
     ];
     all.extend(road_tools());
+    all.extend(game_tools());
     all
 }
 

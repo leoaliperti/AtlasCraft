@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use atlascraft_core::road_model::mesh::Meshes;
+use atlascraft_core::surface::Surfaces;
 use atlascraft_core::water::Quad;
 use atlascraft_core::{ChunkKey, Scattered, Terrain};
 use glam::Vec3;
@@ -119,7 +120,7 @@ impl Viewport {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+        let attributes = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4];
         let pipeline = |label,
                         vertex,
                         fragment,
@@ -260,8 +261,15 @@ impl Viewport {
     }
 
     /// Puts `meshes` in place of the roads and bridges of a chunk; none removes them.
-    pub fn set_roads(&mut self, device: &wgpu::Device, chunk: ChunkKey, meshes: Option<&Meshes>) {
-        self.roads.set(device, chunk, meshes);
+    /// `surfaces` is what is painted on them.
+    pub fn set_roads(
+        &mut self,
+        device: &wgpu::Device,
+        chunk: ChunkKey,
+        meshes: Option<&Meshes>,
+        surfaces: &Surfaces,
+    ) {
+        self.roads.set(device, chunk, meshes, surfaces);
     }
 
     /// Puts `instances` in place of the painted instances of a square of the map.
@@ -276,20 +284,26 @@ impl Viewport {
 
     /// Uploads a whole map in place of the previous one. Its roads, water and painted
     /// instances are dropped; set them again.
-    pub fn load(&mut self, device: &wgpu::Device, terrain: &Terrain) {
+    pub fn load(&mut self, device: &wgpu::Device, terrain: &Terrain, surfaces: &Surfaces) {
         self.chunks.clear();
         self.roads.clear();
         self.water.clear();
         self.scatter.clear();
         let keys = terrain.chunks().map(|(key, _)| key).collect();
-        self.update(device, terrain, &keys);
+        self.update(device, terrain, surfaces, &keys);
     }
 
     /// Uploads the chunks named in `stale` again, as [`atlascraft_core::Changes::remesh`] names
     /// them; the others stay as they are.
-    pub fn update(&mut self, device: &wgpu::Device, terrain: &Terrain, stale: &BTreeSet<ChunkKey>) {
+    pub fn update(
+        &mut self,
+        device: &wgpu::Device,
+        terrain: &Terrain,
+        surfaces: &Surfaces,
+        stale: &BTreeSet<ChunkKey>,
+    ) {
         for &key in stale {
-            let Some(mesh) = chunk_mesh(terrain, key) else {
+            let Some(mesh) = chunk_mesh(terrain, surfaces, key) else {
                 self.chunks.remove(&key);
                 continue;
             };

@@ -8,8 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::places::{MAX_CORNERS, MAX_ZONE_NAME, MAX_ZONES};
 use crate::roads::{Corner, Height, RoadDraw, Side, Walk};
 use crate::scatter::{MAX_PAINTED, MAX_PRESET_ASSETS, MAX_PRESETS, MAX_SCATTERED, Preset};
+use crate::surface::Surface;
 use crate::terrain::{MAX_CHUNKS, MAX_COORDINATE, MAX_HEIGHT};
 use crate::water::{LakeProblem, MAX_LAKES, MAX_RIVER_CUT, MAX_RIVER_POINTS};
 
@@ -160,6 +162,46 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         traffic: Option<Side>,
     },
+    /// Cover the ground, and the roads on it, with a surface along a stroke.
+    SurfacePaint {
+        surface: Surface,
+        points: Vec<[f64; 2]>,
+        radius: f64,
+    },
+    /// Take the painted surfaces off along a stroke.
+    SurfaceErase {
+        points: Vec<[f64; 2]>,
+        radius: f64,
+    },
+    /// Set where play starts, replacing an earlier start.
+    StartSet {
+        position: [f64; 2],
+        /// Degrees around +Y: 0 faces +Z, 90 faces +X.
+        #[serde(default)]
+        yaw: f64,
+    },
+    StartRemove,
+    /// Set the outline that play should stay inside, replacing an earlier one.
+    BoundsSet {
+        points: Vec<[f64; 2]>,
+    },
+    BoundsRemove,
+    /// Give an area a name.
+    ZoneAdd {
+        name: String,
+        points: Vec<[f64; 2]>,
+    },
+    /// Changes what is given of one zone.
+    ZoneSet {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        points: Option<Vec<[f64; 2]>>,
+    },
+    ZoneDelete {
+        id: u64,
+    },
     /// Start collecting the following commands into one undo step (a drag, an agent batch).
     BeginGroup,
     /// Close the group.
@@ -300,6 +342,22 @@ pub enum CommandError {
     PaintTooLarge,
     #[error("the map cannot hold more than {MAX_SCATTERED} instances or their assets")]
     TooManyInstances,
+    #[error("an outline needs between 3 and {MAX_CORNERS} corners")]
+    OutlineCorners,
+    #[error("the outline must not cross or touch itself and must enclose at least 1 square metre")]
+    OutlineShape,
+    #[error(
+        "a zone name is 1 to {MAX_ZONE_NAME} characters without line breaks or spaces around it"
+    )]
+    ZoneName,
+    #[error("a map holds at most {MAX_ZONES} zones")]
+    TooManyZones,
+    #[error("there is no zone {0}")]
+    UnknownZone(u64),
+    #[error("the map has no start")]
+    NoStart,
+    #[error("the map has no bounds")]
+    NoBounds,
 }
 
 pub(crate) fn within(

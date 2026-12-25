@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use atlascraft_core::road_model::graph::{PATH_WIDTHS, SIDEWALK_WIDTHS};
+use atlascraft_core::surface::Surface;
 use atlascraft_core::{Command, CommandError, Document, Library, Mode, Shape, demo};
 use craft::behavior::IconId;
 use craft::theme::variant::{Emphasis, Tone, Variant};
@@ -21,6 +22,7 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::env::WindowKey;
 use craft::ui::shell::{AppShell, Slot, SlotSize};
 use craft::ui::style::TypeRole;
+use craft::ui::text::TextField;
 use craft::ui::value_drag::SliderScale;
 use eframe::egui::{self, Key, Modifiers, Ui};
 use eframe::egui_wgpu::RenderState;
@@ -33,10 +35,10 @@ use crate::chat_panel::{Access, Ask, ChatPanel};
 use crate::files::{Files, Next};
 use crate::i18n::Translator;
 use crate::look::{Appearance, Look};
-use crate::nature::{self, Kind, Settings, preset_label};
+use crate::nature::{self, Kind, Settings, preset_label, surface_label};
 use crate::selection_bar::SelectionBar;
 use crate::session::{Erase, Session};
-use crate::view::{self, MapView, OBJECT_REFUSED};
+use crate::view::{self, MapView, OBJECT_REFUSED, PLACE_REFUSED};
 use crate::way;
 
 /// Cells along a side of the demonstration terrain.
@@ -85,8 +87,8 @@ const fn draws(kind: Kind, key: Key) -> Option<(Use, Key)> {
 }
 
 /// The tools of the plan, and the one that selects, in the order of the rail: selecting, shaping
-/// the ground, water, what grows or is scattered, and the ways.
-pub const TOOLS: [Tool; 12] = [
+/// the ground, water, what grows or is scattered, the ways, and what a game reads from the map.
+pub const TOOLS: [Tool; 16] = [
     tool("Select", "selection_arrow", 0, Some((Use::Select, Key::V))),
     tool("Raise", "arrow_up", 1, paint(Mode::Raise, Key::Num1)),
     tool("Lower", "arrow_down", 1, paint(Mode::Lower, Key::Num2)),
@@ -104,6 +106,10 @@ pub const TOOLS: [Tool; 12] = [
     tool("Programmable brush", "brush", 3, draws(Kind::Brush, Key::B)),
     tool("Road", "route_straight", 4, draws(Kind::Road, Key::Num9)),
     tool("Path", "route_curved", 4, draws(Kind::Path, Key::Num0)),
+    tool("Surface", "paint_bucket", 5, draws(Kind::Surface, Key::T)),
+    tool("Start point", "flag", 5, draws(Kind::Start, Key::P)),
+    tool("Map bounds", "marquee_rect", 5, draws(Kind::Bounds, Key::L)),
+    tool("Zone", "lasso", 5, draws(Kind::Zone, Key::Z)),
 ];
 
 /// The brush settings of the options bar.
@@ -142,6 +148,22 @@ pub struct Folders {
     pub look: Option<PathBuf>,
 }
 
+/// What the window shows first.
+#[derive(Debug, Default, PartialEq)]
+pub struct Opened {
+    /// Generated hills instead of an empty map.
+    pub demo: bool,
+    /// The project to open.
+    pub file: Option<PathBuf>,
+    /// The tool in hand, by its [`tool_key`].
+    pub tool: Option<String>,
+}
+
+/// The name of a tool on the command line.
+pub fn tool_key(tool: &Tool) -> String {
+    tool.name.to_lowercase().replace(' ', "-")
+}
+
 pub struct Shell {
     pub translator: Translator,
     /// The theme and the appearance picked for it.
@@ -176,7 +198,7 @@ impl Shell {
         render_state: RenderState,
         translator: Translator,
         context: &egui::Context,
-        demo: bool,
+        opened: Opened,
         folders: Folders,
     ) -> Self {
         let Folders {
@@ -185,22 +207,25 @@ impl Shell {
             chat: chat_dir,
             look: look_dir,
         } = folders;
-        let document = if demo {
+        let document = if opened.demo {
             demo::document(DEMO_CELLS, 7)
         } else {
             Document::default()
         };
-        let files = Files::new(context, recovery_dir, &translator);
+        let mut files = Files::new(context, recovery_dir, &translator);
         let library = Arc::new(Library::builtin(None));
         for problem in library.problems() {
             log::warn!("asset {}: {}", problem.folder, problem.message);
         }
         let mut session = Session::new(document);
         session.use_library(&library);
+        if let Some(path) = opened.file {
+            files.open(path, &mut session, &translator);
+        }
         let mut agents = Agents::new(context, agents_dir);
         // Agents add to the same library that the user sees.
         agents.library = Some(library);
-        Self {
+        let mut shell = Self {
             translator,
             look: Look::load(look_dir),
             settings_open: false,
@@ -221,7 +246,12 @@ impl Shell {
             chat: ChatPanel::new(context, chat_dir),
             title: String::new(),
             toggle_view: false,
+        };
+        let asked = TOOLS.iter().find(|t| Some(tool_key(t)) == opened.tool);
+        if let Some((works, _)) = asked.and_then(|tool| tool.works) {
+            shell.take_up(works);
         }
+        shell
     }
 
     /// Whether the window may close now; if not, the question about unsaved changes opens.
@@ -393,6 +423,17 @@ impl Shell {
         before != self.translator.lang()
     }
 
+    /// Keeps the zone tool in step with the map and applies the name typed for the zone chosen.
+    fn name_zone(&mut self, typing: bool) {
+        let word = self.translator.t("Zone");
+        let document = self.session.document();
+        if let Some(command) = self.settings.zone.update(document, typing, word)
+            && let Err(error) = self.session.edit(&command)
+        {
+            self.refused(PLACE_REFUSED, &error);
+        }
+    }
+
     fn refused(&mut self, what: &'static str, error: &CommandError) {
         let what = self.translator.t(what);
         let why = nature::explain(&self.translator, error);
@@ -408,6 +449,10 @@ impl Shell {
             self.view.cancel_gesture();
         } else if let Err(error) = self.view.confirm_turn(&mut self.session) {
             self.refused(OBJECT_REFUSED, &error);
+        }
+        // So is a name that is still being typed.
+        if self.drawing == Some(Kind::Zone) && !self.selecting {
+            self.name_zone(false);
         }
         let Self {
             files,
@@ -538,6 +583,15 @@ impl Shell {
             Some(Kind::Forest | Kind::Brush) => {
                 settings.radius = (settings.radius + 2.0 * sign).clamp(1.0, 256.0);
             }
+            Some(Kind::Surface) => {
+                let step = if settings.surface_radius < 8.0 {
+                    0.5
+                } else {
+                    2.0
+                };
+                settings.surface_radius = (settings.surface_radius + step * sign).clamp(0.5, 256.0);
+            }
+            Some(Kind::Start | Kind::Bounds | Kind::Zone) => {}
         }
     }
 
@@ -747,6 +801,7 @@ fn settings_popover(
 /// The settings of the tool in hand, in a bar above the map that goes on to a second line when
 /// it must.
 fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
+    let entered = ui.input(|i| i.key_pressed(Key::Enter));
     let t = &shell.translator;
     let in_hand = shell
         .tool_in_hand()
@@ -814,6 +869,37 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
         water,
         objects,
     ] = words;
+    let surfaces: Vec<_> = std::iter::once(None)
+        .chain(Surface::ALL.map(Some))
+        .map(|s| Entry::new(s, surface_label(t, s)))
+        .collect();
+    let places = shell.session.document().places();
+    let new_zone = t.t("New zone").to_owned();
+    let zones: Vec<_> = std::iter::once(Entry::new(None, new_zone))
+        .chain(
+            places
+                .zones()
+                .map(|z| Entry::new(Some(z.id), z.name.clone())),
+        )
+        .collect();
+    let (has_start, has_bounds) = (places.start().is_some(), places.bounds().is_some());
+    let [
+        surface,
+        zone,
+        name,
+        delete_start,
+        delete_bounds,
+        delete_zone,
+    ] = [
+        "Surface",
+        "Zone",
+        "Name",
+        "Remove start point",
+        "Remove bounds",
+        "Delete zone",
+    ]
+    .map(|key| t.t(key).to_owned());
+    let mut place_change = None;
     let settings = &mut shell.settings;
     let erase = &mut shell.erase;
     let side_tab = &mut shell.side_tab;
@@ -963,6 +1049,31 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
                         *side_tab = SideTab::Brush;
                     }
                 }
+                Some(Kind::Surface) => {
+                    let value = &mut settings.surface;
+                    Select::new(surface.clone(), Bind::bound(value), &surfaces).show(ui);
+                    let value = &mut settings.surface_radius;
+                    number(ui, &radius, "m", value, (0.5, 256.0), 0.5, log);
+                }
+                Some(Kind::Start) => {
+                    if remove_button(ui, &delete_start, has_start) {
+                        place_change = Some(Command::StartRemove);
+                    }
+                }
+                Some(Kind::Bounds) => {
+                    if remove_button(ui, &delete_bounds, has_bounds) {
+                        place_change = Some(Command::BoundsRemove);
+                    }
+                }
+                Some(Kind::Zone) => {
+                    let choice = &mut settings.zone;
+                    Select::new(zone.clone(), Bind::bound(&mut choice.id), &zones).show(ui);
+                    Text::new(name.clone()).shade(Shade::Muted).show(ui);
+                    TextField::new(name.clone(), Bind::bound(&mut choice.name)).show(ui);
+                    if remove_button(ui, &delete_zone, choice.id.is_some()) {
+                        place_change = choice.id.map(|id| Command::ZoneDelete { id });
+                    }
+                }
                 None => {
                     number(ui, &size, "m", &mut brush.size, SIZE_RANGE, 1.0, log);
                     if brush.mode == Mode::Erase {
@@ -990,6 +1101,25 @@ fn tool_bar(ui: &mut Ui, shell: &mut Shell) {
         .view
         .change_selected(&mut shell.session, &changes, &shell.translator);
     apply_road_settings(ui, shell);
+    if drawing == Some(Kind::Zone) && place_change.is_none() {
+        shell.name_zone(ui.ctx().text_edit_focused() && !entered);
+    }
+    if let Some(command) = place_change {
+        if let Err(error) = shell.session.edit(&command) {
+            shell.refused(PLACE_REFUSED, &error);
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
+/// A button that takes something off the map, dim while there is nothing to take.
+fn remove_button(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    Button::new(label.to_owned())
+        .icon(IconId::new("trash"))
+        .variant(Variant::GHOST)
+        .enabled(enabled)
+        .show(ui)
+        .clicked()
 }
 
 /// Changes the road settings of the map once the user has let go of their slider.

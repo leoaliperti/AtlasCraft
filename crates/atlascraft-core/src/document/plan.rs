@@ -1,4 +1,4 @@
-//! The water, preset and eraser commands.
+//! The water, preset, surface, eraser and place commands.
 
 use std::sync::Arc;
 
@@ -6,6 +6,7 @@ use super::Document;
 use crate::Changes;
 use crate::command::{Command, CommandError, within};
 use crate::history::Step;
+use crate::places::{self, MAX_ZONES, Places, Start, Zone};
 use crate::scatter::{self, MAX_PRESETS, builtin_presets};
 use crate::terrain::{MAX_COORDINATE, MAX_HEIGHT};
 use crate::water::{self, Lake, MAX_LAKES, MAX_RIVER_CUT, River};
@@ -115,11 +116,88 @@ impl Document {
                 scatter::check_stroke(points, *radius)?;
                 step = self.erase(points, *radius, preset.as_deref());
             }
+            Command::SurfacePaint {
+                surface,
+                points,
+                radius,
+            } => step.surfaces = self.surfaces.stroke(Some(*surface), points, *radius)?,
+            Command::SurfaceErase { points, radius } => {
+                step.surfaces = self.surfaces.stroke(None, points, *radius)?;
+            }
             _ => return Err(CommandError::OutOfRange("command")),
         }
         if used_id {
             self.next_id += 1;
         }
         Ok(self.commit(step))
+    }
+
+    /// Checks and applies a command for the start, the bounds or the zones.
+    pub(super) fn edit_places(&mut self, command: &Command) -> Result<Changes, CommandError> {
+        let mut places = Places::clone(&self.places);
+        let mut new_zone = None;
+        match command {
+            Command::StartSet { position, yaw } => {
+                places::check_position(*position)?;
+                places.start = Some(Start {
+                    position: *position,
+                    yaw: super::turn(*yaw)?,
+                });
+            }
+            Command::StartRemove => {
+                places.start.take().ok_or(CommandError::NoStart)?;
+            }
+            Command::BoundsSet { points } => {
+                places::check_outline(points)?;
+                places.bounds = Some(points.clone());
+            }
+            Command::BoundsRemove => {
+                places.bounds.take().ok_or(CommandError::NoBounds)?;
+            }
+            Command::ZoneAdd { name, points } => {
+                places::check_name(name)?;
+                places::check_outline(points)?;
+                if places.zones.len() >= MAX_ZONES {
+                    return Err(CommandError::TooManyZones);
+                }
+                let zone = Zone {
+                    id: self.next_id,
+                    name: name.clone(),
+                    points: points.clone(),
+                };
+                new_zone = Some(zone.id);
+                places.zones.insert(zone.id, zone);
+            }
+            Command::ZoneSet { id, name, points } => {
+                let zone = places
+                    .zones
+                    .get_mut(id)
+                    .ok_or(CommandError::UnknownZone(*id))?;
+                if let Some(name) = name {
+                    places::check_name(name)?;
+                    zone.name.clone_from(name);
+                }
+                if let Some(points) = points {
+                    places::check_outline(points)?;
+                    zone.points.clone_from(points);
+                }
+            }
+            Command::ZoneDelete { id } => {
+                places
+                    .zones
+                    .remove(id)
+                    .ok_or(CommandError::UnknownZone(*id))?;
+            }
+            _ => return Err(CommandError::OutOfRange("command")),
+        }
+        if new_zone.is_some() {
+            self.next_id += 1;
+        }
+        let mut changes = self.commit(Step {
+            places: Some(Arc::new(places)),
+            ..Step::default()
+        });
+        changes.new_zone = new_zone;
+        Ok(changes)
     }
 }

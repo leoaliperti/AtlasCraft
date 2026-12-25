@@ -1,11 +1,14 @@
 //! The `.atlas` project file: a ZIP with `project.json`, one `chunks/X_Z.bin` per chunk of
 //! painted terrain, `objects.json`, `water.json` (river and lake rules), `brushes.json` (saved
 //! presets), `scatter.json` and `scatter.bin` (painted instances) and `assets/<id>/` for each
-//! asset in use. `roads.json` holds the road network. Version 1 had no objects, version 2
-//! nothing after them and version 3 no roads; all are still read.
+//! asset in use. `roads.json` holds the road network, `surfaces/X_Z.bin` the painted surfaces of a
+//! chunk and `places.json` the start, the bounds and the zones. Version 1 had no objects, version
+//! 2 nothing after them, version 3 no roads and version 4 no surfaces or places; all are still
+//! read.
 //!
 //! A chunk entry holds its samples row by row along X as little-endian `i32` centimetres, with
-//! `i32::MIN` for void. Files are untrusted: every size is limited and every value checked.
+//! `i32::MIN` for void. A surface entry holds one [`Surface::code`] per sample in the same order,
+//! 0 where nothing is painted. Files are untrusted: every size is limited and every value checked.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
@@ -21,7 +24,9 @@ use crate::asset::{
 };
 use crate::document::{MAX_ASSET_BYTES, Parts};
 use crate::object::{MAX_OBJECTS, Object};
+use crate::places::{MAX_CORNERS, MAX_ZONES, Places, Start, Zone};
 use crate::scatter::{Align, Kind, MAX_SCATTERED, Preset, Stored, builtin_presets};
+use crate::surface::SurfaceChunk;
 use crate::terrain::{
     CHUNK_LEN, CHUNK_SAMPLES, Chunk, ChunkKey, MAX_CHUNKS, MAX_COORDINATE, MAX_HEIGHT, Terrain,
 };
@@ -29,8 +34,12 @@ use crate::water::{Lake, MAX_LAKES, MAX_RIVERS, River};
 use crate::{Document, Settings};
 
 const FORMAT: &str = "atlascraft-project";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const ROADS: &str = "roads.json";
+const PLACES: &str = "places.json";
+const MAX_PLACES_BYTES: u64 = 64 * ((MAX_ZONES + 1) * (MAX_CORNERS + 8)) as u64;
+const CHUNKS: &str = "chunks/";
+const SURFACES: &str = "surfaces/";
 const WATER: &str = "water.json";
 const MAX_WATER_BYTES: u64 = 8 * 1024 * 1024;
 const BRUSHES: &str = "brushes.json";
@@ -132,6 +141,15 @@ struct StoredKind {
     avoid_objects: bool,
 }
 
+/// The start, the bounds and the zones.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPlaces {
+    start: Option<Start>,
+    bounds: Option<Vec<[f64; 2]>>,
+    zones: Vec<Zone>,
+}
+
 /// The asset id and file of an entry under `assets/`.
 fn asset_entry(name: &str) -> Option<(&str, &str)> {
     let (id, file) = name.strip_prefix("assets/")?.split_once('/')?;
@@ -147,6 +165,8 @@ struct Read {
     kinds: StoredKinds,
     scatter: Vec<u8>,
     roads: Network,
+    surfaces: BTreeMap<ChunkKey, SurfaceChunk>,
+    places: StoredPlaces,
 }
 
 /// Builds the contents from their stored form and the embedded files, using every asset.
@@ -230,6 +250,21 @@ fn restore(
         }
     }
 
+    let mut places = Places {
+        start: read.places.start,
+        bounds: read.places.bounds,
+        zones: BTreeMap::new(),
+    };
+    for zone in read.places.zones {
+        if !fresh(zone.id) {
+            return Err(invalid(PLACES));
+        }
+        places.zones.insert(zone.id, zone);
+    }
+    if places.validate().is_err() {
+        return Err(invalid(PLACES));
+    }
+
     let mut names: BTreeSet<String> = builtin_presets().into_iter().map(|p| p.name).collect();
     for preset in &read.brushes.presets {
         if preset.validate().is_err() || !names.insert(preset.name.clone()) {
@@ -287,17 +322,19 @@ fn restore(
         scatter,
         next_id: stored.next_id,
         roads: read.roads,
+        surfaces: read.surfaces,
+        places,
     })
 }
 
-fn chunk_name((x, z): ChunkKey) -> String {
-    format!("chunks/{x}_{z}.bin")
+fn chunk_name(folder: &str, (x, z): ChunkKey) -> String {
+    format!("{folder}{x}_{z}.bin")
 }
 
-/// The key of a chunk entry. Only the one spelling `chunk_name` writes is accepted.
-fn chunk_key(name: &str, cell_size: f32) -> Option<ChunkKey> {
+/// The key of a chunk entry in `folder`. Only the one spelling `chunk_name` writes is accepted.
+fn chunk_key(folder: &str, name: &str, cell_size: f32) -> Option<ChunkKey> {
     let (x, z) = name
-        .strip_prefix("chunks/")?
+        .strip_prefix(folder)?
         .strip_suffix(".bin")?
         .split_once('_')?;
     let key: ChunkKey = (x.parse().ok()?, z.parse().ok()?);
@@ -305,7 +342,7 @@ fn chunk_key(name: &str, cell_size: f32) -> Option<ChunkKey> {
     let chunk_metres = f64::from(CHUNK_SAMPLES) * f64::from(cell_size);
     let limit = (MAX_COORDINATE / chunk_metres).ceil() as u32 + 8;
     let inside = key.0.unsigned_abs() <= limit && key.1.unsigned_abs() <= limit;
-    (inside && chunk_name(key) == name).then_some(key)
+    (inside && chunk_name(folder, key) == name).then_some(key)
 }
 
 fn encode(chunk: &Chunk) -> Vec<u8> {
@@ -365,7 +402,12 @@ impl Document {
         let json = serde_json::to_vec_pretty(&manifest)?;
         writer.add(MANIFEST, &json, Compression::Deflated)?;
         for (key, chunk) in self.base_terrain().chunks() {
-            writer.add(&chunk_name(key), &encode(chunk), Compression::Deflated)?;
+            let name = chunk_name(CHUNKS, key);
+            writer.add(&name, &encode(chunk), Compression::Deflated)?;
+        }
+        for (key, chunk) in self.surfaces().chunks() {
+            let name = chunk_name(SURFACES, key);
+            writer.add(&name, chunk.codes(), Compression::Deflated)?;
         }
         let stored = StoredObjects {
             next_id: self.next_id(),
@@ -422,6 +464,13 @@ impl Document {
         writer.add(SCATTER, &records, Compression::Deflated)?;
         let roads = self.road_network().to_json()?;
         writer.add(ROADS, roads.as_bytes(), Compression::Deflated)?;
+        let places = StoredPlaces {
+            start: self.places().start(),
+            bounds: self.places().bounds().map(<[_]>::to_vec),
+            zones: self.places().zones().cloned().collect(),
+        };
+        let json = serde_json::to_vec(&places)?;
+        writer.add(PLACES, &json, Compression::Deflated)?;
         // Only the assets in use are embedded.
         let assets: BTreeMap<&str, &Arc<Asset>> = self
             .objects()
@@ -444,8 +493,8 @@ impl Document {
             return Err(ProjectError::TooLarge);
         }
         let limits = Limits {
-            max_entries: (MAX_CHUNKS + 2 * MAX_ASSETS) as u64 + 7,
-            max_total_bytes: (MAX_CHUNKS * CHUNK_BYTES + MAX_ASSET_BYTES) as u64
+            max_entries: (2 * MAX_CHUNKS + 2 * MAX_ASSETS) as u64 + 8,
+            max_total_bytes: (MAX_CHUNKS * (CHUNK_BYTES + CHUNK_LEN) + MAX_ASSET_BYTES) as u64
                 + MAX_ASSETS as u64 * MAX_DESCRIPTION_BYTES
                 + MAX_MANIFEST_BYTES
                 + MAX_OBJECTS_BYTES
@@ -453,6 +502,7 @@ impl Document {
                 + MAX_BRUSHES_BYTES
                 + MAX_KINDS_BYTES
                 + MAX_JSON_BYTES as u64
+                + MAX_PLACES_BYTES
                 + (MAX_SCATTERED * RECORD) as u64,
         };
         let mut archive = Archive::open(bytes, limits)?;
@@ -518,6 +568,19 @@ impl Document {
                 read.roads = Network::from_json(json)?;
                 continue;
             }
+            if manifest.version >= 5 && name == PLACES {
+                let data = archive.read(&name, MAX_PLACES_BYTES)?.ok_or_else(invalid)?;
+                read.places = serde_json::from_slice(&data)?;
+                continue;
+            }
+            if manifest.version >= 5
+                && let Some(key) = chunk_key(SURFACES, &name, terrain.cell_size())
+            {
+                let data = archive.read(&name, CHUNK_LEN as u64)?.ok_or_else(invalid)?;
+                let chunk = SurfaceChunk::from_codes(data).ok_or_else(invalid)?;
+                read.surfaces.insert(key, chunk);
+                continue;
+            }
             if manifest.version >= 2
                 && let Some((id, file)) = asset_entry(&name)
             {
@@ -533,7 +596,7 @@ impl Document {
                 files.insert((id.to_owned(), file.to_owned()), data);
                 continue;
             }
-            let key = chunk_key(&name, terrain.cell_size()).ok_or_else(invalid)?;
+            let key = chunk_key(CHUNKS, &name, terrain.cell_size()).ok_or_else(invalid)?;
             let data = archive
                 .read(&name, CHUNK_BYTES as u64)?
                 .ok_or_else(invalid)?;
