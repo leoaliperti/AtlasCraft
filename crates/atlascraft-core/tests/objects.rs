@@ -226,6 +226,35 @@ fn a_project_carries_its_objects_and_their_assets() {
 }
 
 #[test]
+fn a_model_with_mesh_collision_leaves_its_openings_free() {
+    let mut library = Library::load(&library_dir());
+    let bench = library.get("bench").unwrap_or_else(|| unreachable!());
+    let json = String::from_utf8_lossy(bench.json())
+        .replacen("\"bench\"", "\"open_bench\"", 1)
+        .replacen("\"footprint\",", "\"mesh\",", 1);
+    assert!(json.contains("\"collision\": \"mesh\""));
+    let open = Asset::new(json.into_bytes(), bench.model().to_vec());
+    let open = open.unwrap_or_else(|error| unreachable!("{error}"));
+    let triangles = open.triangles().len();
+    assert!(library.insert(Arc::new(open)).is_ok());
+    let mut map = hill();
+    map.set_library(Arc::new(library));
+    place(&mut map, "bench", [10.0, 0.0], false);
+    let before = map.solids();
+    let [block] = &before[..] else {
+        unreachable!("a footprint is one solid")
+    };
+    place(&mut map, "open_bench", [10.0, 0.0], false);
+    let parts = &map.solids()[1..];
+    assert_eq!(parts.len(), triangles);
+    // Both stand on the same ground, and no triangle fills the whole block.
+    let low = parts.iter().map(|s| s.bottom).fold(f32::MAX, f32::min);
+    assert!((low - block.bottom).abs() < 0.05);
+    assert!(parts.iter().all(|s| s.top <= block.top + 0.05));
+    assert!(parts.iter().any(|s| s.bottom > block.bottom + 0.2));
+}
+
+#[test]
 fn hostile_objects_and_assets_are_refused() {
     let library = Library::load(&library_dir());
     let bench = library.get("bench").unwrap_or_else(|| unreachable!());

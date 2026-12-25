@@ -66,6 +66,9 @@ pub enum CollisionRule {
     /// A solid prism over the footprint.
     #[default]
     Footprint,
+    /// The model itself, for things one can go into or under: every triangle is solid over its
+    /// own range of heights.
+    Mesh,
     None,
 }
 

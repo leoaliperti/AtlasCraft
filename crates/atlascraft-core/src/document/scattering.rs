@@ -10,7 +10,7 @@ use crate::Changes;
 use crate::asset::{Asset, Category, CollisionRule, TerrainRule};
 use crate::command::CommandError;
 use crate::history::Step;
-use crate::object::{Object, Solid};
+use crate::object::{self, Object, Solid};
 use crate::roads::RoadLines;
 use crate::scatter::{
     self, Align, Footprints, Kind, MAX_PAINTED, MAX_SCATTERED, PaintReport, Preset, Scattered,
@@ -131,6 +131,17 @@ impl Document {
         for instance in self.instances() {
             let info = instance.kind.asset.info();
             if info.collision == CollisionRule::None {
+                continue;
+            }
+            if info.collision == CollisionRule::Mesh {
+                object::mesh_solids(
+                    &instance.kind.asset,
+                    instance.position,
+                    instance.yaw,
+                    instance.y,
+                    instance.scale,
+                    into,
+                );
                 continue;
             }
             into.push(Solid {

@@ -34,7 +34,7 @@ An asset is a folder `<id>/` containing `model.glb` and `asset.json`.
 | `footprint` | convex or simple polygon on the ground, `[x, z]` metres around the origin |
 | `terrain` | `none` (sits on the ground), `adapt` (flatten, cutting and filling), `foundation` (level base, the foundation asset fills the gap), `embed` (sunk by `embed_depth` into the terrain) |
 | `foundation` | id of a foundation asset, or `null` |
-| `collision` | `footprint` (solid prism of `height`) or `none` |
+| `collision` | `footprint` (solid prism of `height`), `mesh` (every triangle of the model is solid, for things one can go into or under) or `none` |
 
 ## Foundation assets
 

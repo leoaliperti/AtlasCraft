@@ -396,6 +396,29 @@ pub(crate) fn compose(
     Some(heights.map_or_else(|| Arc::clone(painted), Arc::new))
 }
 
+/// One upright prism for each triangle of a model standing at `position` and height `y`.
+pub(crate) fn mesh_solids(
+    asset: &Asset,
+    position: [f64; 2],
+    yaw: f64,
+    y: f32,
+    scale: f32,
+    into: &mut Vec<Solid>,
+) {
+    into.extend(asset.triangles().iter().map(|triangle| {
+        let heights = triangle.corners.map(|corner| y + corner[1] * scale);
+        Solid {
+            polygon: triangle
+                .corners
+                .iter()
+                .map(|c| to_world(position, yaw, [c[0] * scale, c[2] * scale]).map(|v| v as f32))
+                .collect(),
+            bottom: heights.into_iter().fold(f32::INFINITY, f32::min),
+            top: heights.into_iter().fold(f32::NEG_INFINITY, f32::max),
+        }
+    }));
+}
+
 /// What is solid of a placed object.
 pub(crate) fn solids(placed: &Placed, into: &mut Vec<Solid>) {
     let object = &placed.object;
@@ -404,11 +427,22 @@ pub(crate) fn solids(placed: &Placed, into: &mut Vec<Solid>) {
         return;
     }
     let flat = |points: Vec<[f64; 2]>| points.iter().map(|p| p.map(|c| c as f32)).collect();
-    into.push(Solid {
-        polygon: flat(object.footprint()),
-        bottom: placed.y,
-        top: placed.y + info.height,
-    });
+    if info.collision == CollisionRule::Mesh {
+        mesh_solids(
+            &object.asset,
+            object.position,
+            object.yaw,
+            placed.y,
+            1.0,
+            into,
+        );
+    } else {
+        into.push(Solid {
+            polygon: flat(object.footprint()),
+            bottom: placed.y,
+            top: placed.y + info.height,
+        });
+    }
     if let Some(foundation) = &placed.foundation
         && foundation.depth > 0.0
     {
