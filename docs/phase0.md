@@ -2,7 +2,7 @@
 
 Status of the parts of phase 0 covered here: workspace, craft-libs integration, window with English
 and Italian, and the wgpu viewport. The other phase 0 experiments of the plan (the three agent CLIs
-and the Unity and Unreal import) are **not done**.
+and the Unity import) are **not done**. The Unreal import was tried later: see the README.
 
 ## What exists
 

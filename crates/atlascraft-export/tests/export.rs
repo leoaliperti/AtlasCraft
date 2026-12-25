@@ -275,6 +275,25 @@ mod tests {
             }
         }
 
+        // Footprint collision is a box as high as the asset; water is not solid.
+        let house = document.library().get("house_small").unwrap().info();
+        let model = |id: &str| {
+            let assets = manifest["assets"].as_array().unwrap();
+            assets.iter().find(|a| a["id"] == id).unwrap()["collision"].clone()
+        };
+        let solid = model("house_small");
+        assert_eq!(solid["type"], "box");
+        let [width, depth, top] = xyz(&solid["max"]);
+        close(
+            [0.0, 0.0, top],
+            [0.0, 0.0, 100.0 * f64::from(house.height)],
+            0.1,
+        );
+        assert!(house.footprint.iter().all(|p| {
+            100.0 * f64::from(p[0]) <= width + 0.1 && 100.0 * f64::from(p[1]) <= depth + 0.1
+        }));
+        assert_eq!(model("sea-water")["type"], "none");
+
         placed_like_the_map(
             &document,
             named(&manifest, "house_small"),

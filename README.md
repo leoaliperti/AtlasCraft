@@ -8,7 +8,8 @@ Early development (version 0.1.0). The design plan is in [docs/PIANO.md](docs/PI
 
 What has not been verified:
 
-- **Unity and Unreal export.** The importer scripts have never been run inside either engine.
+- **Unity export.** The importer script has never been run inside Unity.
+- **Unreal export.** The importer script has been run only in Unreal Engine 5.9 on Linux, on a map with roads, buildings and a forest. Rivers, lakes, bridges and tilted objects have not been tried there.
 - **Chat tab.** The three adapters are tested only against fake CLIs (shell scripts), not against the real Claude Code, Codex or opencode in the test suite.
 - **macOS and Windows.** CI compiles the workspace there but runs no tests, and the app has not been tried on either system. Tests run on Linux only.
 
@@ -182,10 +183,10 @@ A folder that is not empty is refused unless you pass `--overwrite`. Agents use 
 | Target | Output |
 |---|---|
 | `unity` | RAW16 terrain tiles, splatmaps, GLB models and a C# editor importer. Needs the glTFast package. `--tile-size` sets the largest tile. |
-| `unreal` | Landscape heightmap, weightmaps, GLB models and a Python editor script. You create the Landscape by hand. |
+| `unreal` | Landscape heightmap, weightmaps, GLB models and a Python editor script. The script makes the Landscape, places everything and sets collisions; on engine versions without `LandscapeEditorSubsystem` you create the Landscape by hand. |
 | `glb` | The whole map as one `map.glb`. |
 
-The Unity and Unreal exports include a `README.txt` with the import steps. As said above, neither importer has been run in its engine yet, so expect to have to fix things.
+The Unity and Unreal exports include a `README.txt` with the import steps. The Unity importer has not been run in its engine yet, so expect to have to fix things.
 
 ## License
 

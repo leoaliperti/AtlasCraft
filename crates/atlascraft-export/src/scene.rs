@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use atlascraft_core::asset::{Category, CollisionRule};
 use atlascraft_core::preview::road_color;
 use atlascraft_core::road_model::mesh::{Material as Surface, Meshes};
 use atlascraft_core::water::Quad;
@@ -40,8 +41,43 @@ pub(crate) struct Instance {
     pub(crate) up: Option<[f64; 3]>,
 }
 
+/// What is solid of a model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Collision {
+    None,
+    /// Its triangles.
+    Mesh,
+    /// The box around an asset's footprint, as high as the asset, in glTF coordinates.
+    Box {
+        low: [f64; 3],
+        high: [f64; 3],
+    },
+}
+
+impl Collision {
+    fn of(asset: &Asset) -> Self {
+        let info = asset.info();
+        match info.collision {
+            CollisionRule::None => Self::None,
+            CollisionRule::Mesh => Self::Mesh,
+            CollisionRule::Footprint => {
+                let mut low = [f64::MAX, 0.0, f64::MAX];
+                let mut high = [f64::MIN, f64::from(info.height), f64::MIN];
+                for point in &info.footprint {
+                    for (axis, value) in [(0, point[0]), (2, point[1])] {
+                        low[axis] = low[axis].min(f64::from(value));
+                        high[axis] = high[axis].max(f64::from(value));
+                    }
+                }
+                Self::Box { low, high }
+            }
+        }
+    }
+}
+
 /// A model file and the box around it, in glTF coordinates.
 pub(crate) struct Model {
+    pub(crate) collision: Collision,
     pub(crate) glb: Vec<u8>,
     pub(crate) low: [f64; 3],
     pub(crate) high: [f64; 3],
@@ -58,6 +94,11 @@ impl Model {
             }
         }
         Self {
+            // Foundations are blocks, and always solid.
+            collision: match asset.info().category {
+                Category::Foundations => Collision::Mesh,
+                _ => Collision::of(asset),
+            },
             glb: asset.model().to_vec(),
             low,
             high,
@@ -97,6 +138,7 @@ impl Model {
         };
         let scene = Scene::from_meshes(vec![mesh], vec![material]);
         Ok(Self {
+            collision: Collision::None,
             glb: gltf::write_glb(&scene, &limits())?,
             low,
             high,
@@ -166,6 +208,7 @@ impl Model {
         }
         let scene = Scene::from_meshes(vec![mesh], materials);
         Ok(Self {
+            collision: Collision::Mesh,
             glb: gltf::write_glb(&scene, &limits())?,
             low,
             high,

@@ -8,7 +8,7 @@ use atlascraft_core::Document;
 use serde::Serialize;
 
 use crate::ground::{Ground, MATERIALS, SEA_SURFACE, weight_bytes};
-use crate::scene::{self, Contents};
+use crate::scene::{self, Collision, Contents};
 use crate::{EncodeError, ExportError, Output};
 
 const IMPORTER: &str = include_str!("../importers/import_atlascraft.py");
@@ -82,6 +82,7 @@ struct Landscape {
     size_y: u32,
     components_x: u32,
     components_y: u32,
+    /// Along one side: 1 or 2.
     sections_per_component: u32,
     quads_per_section: u32,
     /// World position of vertex (0, 0), in centimetres.
@@ -93,7 +94,36 @@ struct Landscape {
 #[derive(Serialize)]
 struct Layer {
     name: &'static str,
+    /// Linear RGB.
+    color: [f32; 3],
     weightmap: String,
+}
+
+/// What is solid of a model.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Solidity {
+    None,
+    /// The model's own triangles.
+    Mesh,
+    /// A box in the model's space.
+    Box {
+        min: Xyz,
+        max: Xyz,
+    },
+}
+
+impl From<Collision> for Solidity {
+    fn from(collision: Collision) -> Self {
+        match collision {
+            Collision::None => Self::None,
+            Collision::Mesh => Self::Mesh,
+            Collision::Box { low, high } => Self::Box {
+                min: position(low),
+                max: position(high),
+            },
+        }
+    }
 }
 
 /// A model and the box it must have once Unreal has imported it, in centimetres.
@@ -103,6 +133,7 @@ struct ModelEntry {
     file: String,
     min: Xyz,
     max: Xyz,
+    collision: Solidity,
 }
 
 #[derive(Serialize)]
@@ -183,6 +214,7 @@ pub(crate) fn export<E: std::error::Error + 'static>(
         out.file(&weightmap, &image)?;
         layers.push(Layer {
             name: material.name,
+            color: material.albedo,
             weightmap,
         });
     }
@@ -204,6 +236,7 @@ pub(crate) fn export<E: std::error::Error + 'static>(
             file,
             min: position(model.low),
             max: position(model.high),
+            collision: model.collision.into(),
         });
     }
     let instances = instances
@@ -222,7 +255,7 @@ pub(crate) fn export<E: std::error::Error + 'static>(
         "manifest.json",
         &Manifest {
             format: "atlascraft-export",
-            version: 1,
+            version: 2,
             engine: "unreal",
             sea_level_cm: f64::from(SEA_SURFACE) * 100.0,
             landscape: Landscape {
@@ -232,7 +265,7 @@ pub(crate) fn export<E: std::error::Error + 'static>(
                 size_y: height,
                 components_x: layout.components[0],
                 components_y: layout.components[1],
-                sections_per_component: layout.sections * layout.sections,
+                sections_per_component: layout.sections,
                 quads_per_section: layout.section_quads,
                 location: position([min[0], middle, min[1]]),
                 // At scale 100 one heightmap unit is 1/128 cm.
@@ -250,11 +283,6 @@ pub(crate) fn export<E: std::error::Error + 'static>(
     )?;
     out.file("import_atlascraft.py", IMPORTER.as_bytes())?;
     out.file("README.txt", README.as_bytes())?;
-    out.report.notes.push(
-        "The Unreal Landscape is created by hand from terrain/height.png (see README.txt); the \
-         Python script places the models and sets the Landscape's position and scale."
-            .to_owned(),
-    );
     if layout.step != [1.0, 1.0] {
         out.report.notes.push(format!(
             "The map is larger than the largest Landscape: heights were resampled to {} x {} m \
