@@ -124,9 +124,6 @@ fn model_and_interrupt_reach_the_session_and_a_crash_is_reported() -> Outcome {
         session.answer(id, Decision::Allow),
         Err(ChatError::UnknownRequest(_))
     ));
-    let input = fs::read_to_string(folder.join("input.log"))?;
-    assert!(input.contains(r#""outcome":"cancelled""#), "{input}");
-
     session.send("signed out")?;
     let events = until(&mut session, turn_end);
     assert!(
@@ -136,6 +133,9 @@ fn model_and_interrupt_reach_the_session_and_a_crash_is_reported() -> Outcome {
         ),
         "{events:?}"
     );
+    // Read after the fake has answered a later message: the cancelled request is logged by then.
+    let input = fs::read_to_string(folder.join("input.log"))?;
+    assert!(input.contains(r#""outcome":"cancelled""#), "{input}");
 
     session.send("crash")?;
     let events = until(&mut session, |event| matches!(event, Event::Exited { .. }));
