@@ -168,7 +168,7 @@ Without a window that allows agents, or with `--headless`, the agent works on a 
 
 ## Command line
 
-`atlascraft-cli run` applies a JSON script of editing commands to a project without opening a window. See `atlascraft-cli run --help`.
+`atlascraft-cli run` applies a JSON script of editing commands to a project without opening a window. `--assets <folder>` adds a folder of your own assets to the library, so that a whole map can be rebuilt from files. See `atlascraft-cli run --help`.
 
 ## Export
 

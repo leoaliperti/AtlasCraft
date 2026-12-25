@@ -266,6 +266,61 @@ mod tests {
         assert_ne!(std::fs::read(&project).unwrap(), saved);
     }
 
+    #[test]
+    fn a_script_uses_assets_from_another_folder() {
+        let base = folders("assets");
+        let more = base.join("more");
+        let bench = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/library/bench");
+        let add = |id: &str, collision: &str| {
+            let to = more.join(id);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::copy(bench.join("model.glb"), to.join("model.glb")).unwrap();
+            let json = std::fs::read(bench.join("asset.json")).unwrap();
+            let mut json: Value = serde_json::from_slice(&json).unwrap();
+            json["id"] = json!(id);
+            json["collision"] = json!(collision);
+            std::fs::write(to.join("asset.json"), json.to_string()).unwrap();
+        };
+        add("open_bench", "mesh");
+        let text = |name: &str| base.join(name).to_str().unwrap().to_owned();
+        let (script, project, output) = (text("script.json"), text("map.atlas"), text("out"));
+        let commands = json!([
+            {"type": "stroke", "mode": "raise", "radius": 8, "hardness": 0.5, "shape": "circle",
+                "strength": 1, "points": [[0, 0]]},
+            {"type": "object_place", "asset": "open_bench", "position": [0, 0]},
+        ]);
+        std::fs::write(&script, commands.to_string()).unwrap();
+        let new = ["run", &script, "--new", "--output", &project];
+        assert_eq!(run(&new, "").0, 1, "the asset is not a built-in one");
+        let more_text = text("more");
+        let with_assets = [&new[..], &["--assets", &more_text]].concat();
+        let (code, _, err) = run(&with_assets, "");
+        assert_eq!(code, 0, "{err}");
+
+        let export = [
+            "export",
+            "unreal",
+            "--project",
+            &project,
+            "--output",
+            &output,
+        ];
+        assert_eq!(run(&export, "").0, 0);
+        let manifest = std::fs::read(base.join("out/manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+        let assets = manifest["assets"].as_array().unwrap();
+        let open = assets.iter().find(|a| a["id"] == "open_bench").unwrap();
+        assert_eq!(open["collision"], json!({"type": "mesh"}));
+
+        // A folder with a broken asset is refused by name, and nothing is saved.
+        add("broken_bench", "soft");
+        std::fs::remove_file(&project).unwrap();
+        let (code, _, err) = run(&with_assets, "");
+        assert_eq!(code, 1);
+        assert!(err.contains("broken_bench"), "{err}");
+        assert!(!Path::new(&project).exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn exports_stay_inside_the_write_root() {

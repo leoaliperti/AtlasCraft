@@ -14,7 +14,7 @@ mod view;
 
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use atlascraft_core::{CellSize, Command as MapCommand, CommandError, Document, Library, Settings};
@@ -146,6 +146,10 @@ struct RunArgs {
     /// the program or above it].
     #[arg(long, value_name = "DIR")]
     library: Option<PathBuf>,
+    /// Folder of more asset folders, added to the built-in ones (repeatable). An asset with the
+    /// id of an earlier one replaces it.
+    #[arg(long, value_name = "DIR")]
+    assets: Vec<PathBuf>,
     #[command(flatten)]
     roots: Roots,
 }
@@ -163,6 +167,8 @@ enum CliError {
     Script(#[from] serde_json::Error),
     #[error("command {index} was refused: {source}; nothing was saved")]
     Command { index: usize, source: CommandError },
+    #[error("cannot use the assets: {0}; nothing was saved")]
+    Assets(String),
     #[error("the script leaves a group open; nothing was saved")]
     OpenGroup,
     #[error("{0} exists already; use --in-place to change a project, or another --output")]
@@ -275,6 +281,25 @@ fn export_project(args: &ExportArgs, mut out: impl Write) -> Result<(), CliError
     Ok(())
 }
 
+/// Adds every asset of a folder, or fails naming what is wrong with them.
+fn add_assets(library: &mut Library, folder: &Path) -> Result<(), CliError> {
+    let more = Library::load(folder);
+    if !more.problems().is_empty() {
+        let problems = more
+            .problems()
+            .iter()
+            .map(|p| format!("{}: {}", p.folder, p.message))
+            .collect::<Vec<_>>();
+        return Err(CliError::Assets(problems.join("; ")));
+    }
+    for asset in more.assets() {
+        library
+            .insert(Arc::clone(asset))
+            .map_err(|error| CliError::Assets(error.to_string()))?;
+    }
+    Ok(())
+}
+
 fn apply(args: &RunArgs, mut out: impl Write) -> Result<(), CliError> {
     let files = command_files(&args.roots)?;
     let script = files.read(&args.script, MAX_SCRIPT_BYTES)?;
@@ -300,7 +325,11 @@ fn apply(args: &RunArgs, mut out: impl Write) -> Result<(), CliError> {
             cell_size: args.cell_size.unwrap_or_default(),
         }),
     };
-    document.set_library(Arc::new(Library::builtin(args.library.as_deref())));
+    let mut library = Library::builtin(args.library.as_deref());
+    for folder in &args.assets {
+        add_assets(&mut library, &files.readable(folder)?)?;
+    }
+    document.set_library(Arc::new(library));
     let mut open = false;
     for (index, command) in commands.iter().enumerate() {
         document
