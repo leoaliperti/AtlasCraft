@@ -353,7 +353,7 @@ fn dist(a: Point, b: Point) -> f64 {
 /// Unit vector from `a` to `b`, or `None` when zero or not finite.
 fn direction(a: Point, b: Point) -> Option<Point> {
     let len = dist(a, b);
-    (len.is_finite() && len > 0.0).then(|| Point {
+    (len.is_finite() && len > 0.0).then_some(Point {
         x: (b.x - a.x) / len,
         z: (b.z - a.z) / len,
     })
