@@ -1,6 +1,6 @@
 //! The ground as engines need it: a height everywhere and material weights.
 
-use atlascraft_core::{Terrain, query};
+use atlascraft_core::{Document, Surface, Surfaces, Terrain, query};
 use glam::Vec3;
 
 /// How far below sea level, or below the lowest painted ground, the sea bed lies.
@@ -36,6 +36,11 @@ pub(crate) fn srgb(albedo: [f32; 3]) -> [u8; 3] {
     albedo.map(|c| (c.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8)
 }
 
+/// Linear RGB of an sRGB colour, with the same gamma.
+pub(crate) fn linear(color: [u8; 3]) -> [f32; 3] {
+    color.map(|c| (f32::from(c) / 255.0).powf(2.2))
+}
+
 fn smoothstep(low: f32, high: f32, x: f32) -> f32 {
     let t = ((x - low) / (high - low)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -60,6 +65,7 @@ pub(crate) fn weight_bytes([sand, grass, _]: [f32; 3]) -> [u8; 3] {
 /// The painted area of a terrain, with never-painted samples at the sea bed.
 pub(crate) struct Ground<'a> {
     terrain: &'a Terrain,
+    surfaces: &'a Surfaces,
     /// Height of the sea bed, which is the lowest height.
     pub(crate) floor: f32,
     /// Highest painted height, or the water surface if that is higher.
@@ -71,7 +77,8 @@ pub(crate) struct Ground<'a> {
 }
 
 impl<'a> Ground<'a> {
-    pub(crate) fn new(terrain: &'a Terrain) -> Option<Self> {
+    pub(crate) fn new(document: &'a Document) -> Option<Self> {
+        let terrain = document.terrain();
         let summary = query::summary(terrain)?;
         let cell = f64::from(terrain.cell_size());
         let index = |metres: f64| (metres / cell).round() as i32;
@@ -79,6 +86,7 @@ impl<'a> Ground<'a> {
         let last = summary.max.map(|m| index(m) + 1);
         Some(Self {
             terrain,
+            surfaces: document.surfaces(),
             floor: summary.min_height.min(0.0) - SEA_BED_DEPTH,
             top: summary.max_height.max(SEA_SURFACE),
             first,
@@ -92,6 +100,11 @@ impl<'a> Ground<'a> {
 
     pub(crate) fn painted(&self, ix: i32, iz: i32) -> bool {
         self.terrain.sample(ix, iz).is_some()
+    }
+
+    /// The surface painted on the sample nearest to `(u, v)` in sample units.
+    pub(crate) fn surface(&self, u: f64, v: f64) -> Option<Surface> {
+        self.surfaces.sample(u.round() as i32, v.round() as i32)
     }
 
     pub(crate) fn height(&self, ix: i32, iz: i32) -> f32 {

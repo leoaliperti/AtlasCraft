@@ -7,6 +7,7 @@
 use atlascraft_core::Document;
 use serde::Serialize;
 
+use crate::game::{self, Convention, Game, Xyz};
 use crate::ground::{Ground, MATERIALS, SEA_SURFACE, srgb, weight_bytes};
 use crate::scene::{self, Contents};
 use crate::{ExportError, Options, Output};
@@ -15,19 +16,6 @@ const IMPORTER: &str = include_str!("../importers/AtlasCraftImporter.cs");
 const README: &str = include_str!("../importers/unity_readme.txt");
 /// Most tiles of one export.
 const MAX_TILES: usize = 1024;
-
-#[derive(Serialize)]
-struct Xyz {
-    x: f64,
-    y: f64,
-    z: f64,
-}
-
-impl From<[f64; 3]> for Xyz {
-    fn from([x, y, z]: [f64; 3]) -> Self {
-        Self { x, y, z }
-    }
-}
 
 #[derive(Serialize)]
 struct Manifest {
@@ -42,6 +30,8 @@ struct Manifest {
     layers: Vec<Layer>,
     assets: Vec<ModelEntry>,
     instances: Vec<Placement>,
+    #[serde(flatten)]
+    game: Game,
 }
 
 #[derive(Serialize)]
@@ -80,6 +70,13 @@ struct Placement {
     #[serde(skip_serializing_if = "Option::is_none")]
     up: Option<Xyz>,
 }
+
+/// Metres, and objects that look along their +Z.
+const CONVENTION: Convention = Convention {
+    position: |[x, y, z]| [x, y, -z].into(),
+    unit: 1.0,
+    heading: |yaw| 180.0 - yaw,
+};
 
 /// Cells along one side of a tile: the power of two that holds the map, at most as asked.
 fn tile_cells(ground: &Ground, tile_size: u32) -> Option<u32> {
@@ -198,6 +195,14 @@ pub(crate) fn export<E: std::error::Error + 'static>(
             }
         })
         .collect();
+    let (game, grid) = game::collect(document, &CONVENTION);
+    if let Some(grid) = grid {
+        out.file(game::GRID, &grid)?;
+        out.report.notes.push(format!(
+            "The Unity terrain does not show the painted surfaces; they are in {}.",
+            game::GRID
+        ));
+    }
     out.json(
         "manifest.json",
         &Manifest {
@@ -212,6 +217,7 @@ pub(crate) fn export<E: std::error::Error + 'static>(
             layers,
             assets,
             instances,
+            game,
         },
     )?;
     out.file("Editor/AtlasCraftImporter.cs", IMPORTER.as_bytes())?;

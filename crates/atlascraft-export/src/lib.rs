@@ -24,8 +24,17 @@
 //! Never-painted ground is the sea bed, [`SEA_BED_DEPTH`] metres below the lowest of sea level
 //! and the painted ground, and a separate water surface covers it at the height of the editor's
 //! sea. Rivers and lakes are a second water mesh (`inland-water`). Roads and bridges are one
-//! model per chunk (`road-network_X_Z`) with a material per surface. Material weights follow the slope and height rules of the editor's viewport.
+//! model per chunk (`road-network_X_Z`) with a material per
+//! surface, `surface-<name>` where one is painted over them. Material weights follow the slope and
+//! height rules of the editor's viewport; painted ground has a layer per surface for Unreal and
+//! its colour in the GLB.
+//!
+//! # Data for the game
+//!
+//! The manifests for Unity and Unreal also hold the centre line and width of every road, the
+//! grid of painted surfaces, the start, the bounds and the zones, in the engine's coordinates.
 
+mod game;
 mod ground;
 mod map_glb;
 mod scene;
@@ -133,7 +142,7 @@ pub fn export<E: std::error::Error + 'static>(
     options: Options,
     mut write: impl FnMut(&str, &[u8]) -> Result<(), E>,
 ) -> Result<Report, ExportError<E>> {
-    let ground = ground::Ground::new(document.terrain()).ok_or(ExportError::Empty)?;
+    let ground = ground::Ground::new(document).ok_or(ExportError::Empty)?;
     let mut out = Output {
         write: &mut write,
         report: Report {

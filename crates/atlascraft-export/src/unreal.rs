@@ -4,10 +4,11 @@
 //! (Unreal +Y). The height of pixel value `v` is `location.z + (v - 32768) * scale.z / 128`
 //! centimetres.
 
-use atlascraft_core::Document;
+use atlascraft_core::{Document, Surface};
 use serde::Serialize;
 
-use crate::ground::{Ground, MATERIALS, SEA_SURFACE, weight_bytes};
+use crate::game::{self, Convention, Game, Xyz};
+use crate::ground::{Ground, MATERIALS, SEA_SURFACE, linear, weight_bytes};
 use crate::scene::{self, Collision, Contents};
 use crate::{EncodeError, ExportError, Output};
 
@@ -51,19 +52,6 @@ fn layout(cells: [u32; 2]) -> Layout {
 }
 
 #[derive(Serialize)]
-struct Xyz {
-    x: f64,
-    y: f64,
-    z: f64,
-}
-
-impl From<[f64; 3]> for Xyz {
-    fn from([x, y, z]: [f64; 3]) -> Self {
-        Self { x, y, z }
-    }
-}
-
-#[derive(Serialize)]
 struct Manifest {
     format: &'static str,
     version: u32,
@@ -72,6 +60,8 @@ struct Manifest {
     landscape: Landscape,
     assets: Vec<ModelEntry>,
     instances: Vec<Placement>,
+    #[serde(flatten)]
+    game: Game,
 }
 
 #[derive(Serialize)]
@@ -148,6 +138,13 @@ struct Placement {
     up: Option<Xyz>,
 }
 
+/// Centimetres, and actors that look along their +X.
+const CONVENTION: Convention = Convention {
+    position,
+    unit: 100.0,
+    heading: |yaw| 90.0 - yaw,
+};
+
 /// AtlasCraft `(x, y, z)` in metres as an Unreal position in centimetres.
 fn position([x, y, z]: [f64; 3]) -> Xyz {
     [x * 100.0, z * 100.0, y * 100.0].into()
@@ -200,21 +197,34 @@ pub(crate) fn export<E: std::error::Error + 'static>(
     let little: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     out.file("terrain/height.r16", &little)?;
 
-    let weights: Vec<[u8; 3]> = pixels()
-        .map(|(u, v)| weight_bytes(ground.weights_between(u, v)))
+    // The natural materials, then a layer for each painted surface that is not one of them.
+    let mut kinds: Vec<_> = MATERIALS.iter().map(|m| (m.name, m.albedo)).collect();
+    for surface in document.surfaces().used() {
+        if kinds.iter().all(|(name, _)| *name != surface.name()) {
+            kinds.push((surface.name(), linear(surface.color())));
+        }
+    }
+    let weights: Vec<([u8; 3], Option<Surface>)> = pixels()
+        .map(|(u, v)| {
+            let natural = weight_bytes(ground.weights_between(u, v));
+            (natural, ground.surface(u, v))
+        })
         .collect();
     let mut layers = Vec::new();
-    for (index, material) in MATERIALS.iter().enumerate() {
+    for (index, (name, color)) in kinds.into_iter().enumerate() {
         let channel: Vec<u8> = weights
             .iter()
-            .map(|w| w.get(index).copied().unwrap_or(0))
+            .map(|(natural, painted)| match painted {
+                Some(surface) => u8::MAX * u8::from(surface.name() == name),
+                None => natural.get(index).copied().unwrap_or(0),
+            })
             .collect();
-        let weightmap = format!("terrain/weight_{}.png", material.name);
+        let weightmap = format!("terrain/weight_{name}.png");
         let image = png(layout.size, png::BitDepth::Eight, &channel)?;
         out.file(&weightmap, &image)?;
         layers.push(Layer {
-            name: material.name,
-            color: material.albedo,
+            name,
+            color,
             weightmap,
         });
     }
@@ -251,11 +261,15 @@ pub(crate) fn export<E: std::error::Error + 'static>(
             up: i.up.map(|[x, y, z]| [x, z, y].into()),
         })
         .collect();
+    let (game, grid) = game::collect(document, &CONVENTION);
+    if let Some(grid) = grid {
+        out.file(game::GRID, &grid)?;
+    }
     out.json(
         "manifest.json",
         &Manifest {
             format: "atlascraft-export",
-            version: 2,
+            version: 3,
             engine: "unreal",
             sea_level_cm: f64::from(SEA_SURFACE) * 100.0,
             landscape: Landscape {
@@ -279,6 +293,7 @@ pub(crate) fn export<E: std::error::Error + 'static>(
             },
             assets,
             instances,
+            game,
         },
     )?;
     out.file("import_atlascraft.py", IMPORTER.as_bytes())?;

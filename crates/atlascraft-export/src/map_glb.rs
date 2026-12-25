@@ -7,7 +7,7 @@ use atlascraft_core::Document;
 use craft_mesh::{Corner, Material, Mesh, Node, Part, Scene, TextureRef, Trs, gltf, no_external};
 use glam::{DQuat, DVec3};
 
-use crate::ground::{Ground, MATERIALS};
+use crate::ground::{Ground, MATERIALS, linear};
 use crate::scene::{self, Contents, without_uv};
 use crate::{EncodeError, ExportError, Output};
 
@@ -61,6 +61,10 @@ fn block(ground: &Ground, origin: [i32; 2], quads: [u32; 2], stride: i32) -> Opt
                         for (channel, albedo) in color.iter_mut().zip(material.albedo) {
                             *channel += albedo * weight;
                         }
+                    }
+                    if let Some(surface) = ground.surface(f64::from(ix), f64::from(iz)) {
+                        let [r, g, b] = linear(surface.color());
+                        color = [r, g, b, 1.0];
                     }
                     mesh.colors.push(color);
                     mesh.positions.len() as u32 - 1

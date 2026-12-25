@@ -110,6 +110,8 @@ crates/
 | Strada / Sentiero | Vedi sezione 6 |
 | Gomma (aggiunto) | Rimuove oggetti, acqua o vegetazione |
 | Pennello programmabile | Lo configura l'agent; sparge a caso gli asset scelti (vedi sotto) |
+| Fondo (aggiunto) | Dipinge di cosa è fatto il terreno o la strada (asfalto, asfalto rotto, erba, ghiaia, fango, scivoloso), senza cambiare la quota |
+| Punto di partenza, Confini, Zona (aggiunti) | Segnano ciò che un gioco legge dalla mappa: dove si comincia e in che direzione, fin dove si può andare, le aree con un nome |
 
 ### Pennello programmabile
 
@@ -210,6 +212,7 @@ Il server ascolta solo in locale, con un token per ogni avvio.
 | Vista | immagine dall'alto o da una camera scelta |
 | Terreno e acqua | pennellate, spianamento, fiumi, laghi |
 | Strade | crea, modifica nodi, rotonda, controlla pendenze |
+| Fondi e luoghi | dipinge i fondi; partenza, confini e zone |
 | Oggetti | cerca, importa, posiziona, sposta, semina |
 | Lotto | molti comandi in un solo passo di undo |
 
@@ -242,6 +245,8 @@ project.json      versione, unità, impostazioni
 chunks/X_Z.bin    quote (precisione 1 cm), materiali, maschere
 roads.json        nodi e tratti
 water.json        fiumi e laghi
+surfaces/X_Z.bin  fondi dipinti, un byte per campione
+places.json       partenza, confini e zone
 objects.json      istanze, foreste e semine (regole + seme, non ogni albero)
 brushes.json      pennelli programmabili
 assets/           solo gli asset usati
@@ -257,6 +262,7 @@ Scrittura atomica, salvataggio automatico, numero di versione per le migrazioni.
 | Materiali | splatmap | weightmap |
 | Strade, ponti, fondazioni, acqua | GLB | GLB |
 | Oggetti e alberi | posizioni in JSON + GLB | posizioni in JSON + GLB |
+| Dati per il gioco (mezzeria e larghezza delle strade, fondi, partenza, confini, zone) | nel manifest | nel manifest; lo script crea il Player Start e i muri invisibili dei confini |
 | Importazione | script editor C# | script editor Python |
 
 Unity richiede un importatore glTF (per esempio il pacchetto glTFast). Dimensioni e passaggi esatti vanno confermati importando nei due motori: è una prova della fase 0.

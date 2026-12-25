@@ -5,14 +5,14 @@ use std::collections::BTreeMap;
 
 use atlascraft_core::asset::{Category, CollisionRule};
 use atlascraft_core::preview::road_color;
-use atlascraft_core::road_model::mesh::{Material as Surface, Meshes};
+use atlascraft_core::road_model::mesh::{Material as RoadPart, Meshes};
 use atlascraft_core::water::Quad;
-use atlascraft_core::{Asset, ChunkKey, Document};
+use atlascraft_core::{Asset, ChunkKey, Document, Surface, Surfaces};
 use craft_mesh::{AlphaMode, Corner, Limits, Material, Mesh, Part, Scene, gltf};
 use glam::DVec3;
 
 use crate::EncodeError;
-use crate::ground::{Ground, SEA_SURFACE};
+use crate::ground::{Ground, SEA_SURFACE, linear};
 
 /// Asset ids of the water surfaces. Asset ids cannot hold a dash, so no asset has these.
 pub(crate) const WATER: &str = "sea-water";
@@ -146,31 +146,36 @@ impl Model {
     }
 }
 
-/// The name of a road surface in exported materials.
-fn surface_name(surface: Surface) -> &'static str {
-    match surface {
-        Surface::Asphalt => "asphalt",
-        Surface::Footpath => "footpath",
-        Surface::Marking => "road-marking",
-        Surface::Sidewalk => "sidewalk",
-        Surface::Island => "traffic-island",
-        Surface::Concrete => "bridge-concrete",
-        Surface::Skirt => "road-side",
+/// The name of a part of a road in exported materials.
+fn part_name(part: RoadPart) -> &'static str {
+    match part {
+        RoadPart::Asphalt => "asphalt",
+        RoadPart::Footpath => "footpath",
+        RoadPart::Marking => "road-marking",
+        RoadPart::Sidewalk => "sidewalk",
+        RoadPart::Island => "traffic-island",
+        RoadPart::Concrete => "bridge-concrete",
+        RoadPart::Skirt => "road-side",
     }
 }
 
 impl Model {
     /// The roads and bridges of one chunk, with vertices relative to `origin` and one material
     /// per surface.
-    fn roads(name: &str, meshes: &Meshes, origin: [f64; 3]) -> Result<Self, EncodeError> {
+    fn roads(
+        name: &str,
+        meshes: &Meshes,
+        surfaces: &Surfaces,
+        origin: [f64; 3],
+    ) -> Result<Self, EncodeError> {
         let mut low = [f64::MAX; 3];
         let mut high = [f64::MIN; 3];
         let mut mesh = Mesh {
             name: name.to_owned(),
             ..Mesh::default()
         };
-        let mut materials = Vec::new();
-        for (&surface, part) in &meshes.0 {
+        let mut materials: Vec<Material> = Vec::new();
+        for ((kind, paint), part) in surfaces.over_roads(meshes) {
             let mut corners = Vec::with_capacity(part.indices.len());
             for triangle in part.indices.as_chunks::<3>().0 {
                 let [a, b, c] = triangle.map(|i| {
@@ -189,17 +194,24 @@ impl Model {
                     mesh.normals.push(normal.to_array());
                 }
             }
-            let [r, g, b] = road_color(surface).map(|c| {
-                // glTF colours are linear.
-                (f32::from(c) / 255.0).powf(2.2)
-            });
+            let name = paint.map_or_else(
+                || part_name(kind).to_owned(),
+                |surface| format!("surface-{}", surface.name()),
+            );
+            // The same paint may lie on several parts of the road.
+            let known = materials.iter().position(|m| m.name == name);
             mesh.parts.push(Part {
-                material: Some(materials.len()),
+                material: Some(known.unwrap_or(materials.len())),
                 corners,
                 ..Part::default()
             });
+            if known.is_some() {
+                continue;
+            }
+            // glTF colours are linear.
+            let [r, g, b] = linear(paint.map_or_else(|| road_color(kind), Surface::color));
             materials.push(Material {
-                name: surface_name(surface).to_owned(),
+                name,
                 base_color: [r, g, b, 1.0],
                 roughness: 0.9,
                 metallic: 0.0,
@@ -296,7 +308,10 @@ pub(crate) fn contents(
     for (key, meshes) in document.road_chunks() {
         let id = road_id(key);
         let origin = [f64::from(key.0) * chunk, 0.0, f64::from(key.1) * chunk];
-        models.insert(id.clone(), Model::roads(&id, meshes, origin)?);
+        models.insert(
+            id.clone(),
+            Model::roads(&id, meshes, document.surfaces(), origin)?,
+        );
         instances.push(Instance {
             name: id.clone(),
             asset: id,

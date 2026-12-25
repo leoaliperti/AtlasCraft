@@ -137,6 +137,77 @@ mod tests {
         assert!(text.contains("rivers_and_lakes") && text.contains("tree_palm_p"));
     }
 
+    #[test]
+    fn roads_surfaces_and_places_reach_the_game_where_the_map_has_them() {
+        let mut map = island();
+        for command in [
+            serde_json::json!({"type": "road_draw", "forward": 2, "backward": 1,
+                "points": [[-30.0, 20.0], [30.0, 20.0]]}),
+            serde_json::json!({"type": "surface_paint", "surface": "mud", "radius": 4,
+                "points": [[-20.0, 20.0]]}),
+            serde_json::json!({"type": "surface_paint", "surface": "slippery", "radius": 2,
+                "points": [[8.0, -14.0]]}),
+            serde_json::json!({"type": "start_set", "position": [-20.0, 30.0], "yaw": 90.0}),
+            serde_json::json!({"type": "bounds_set",
+                "points": [[-35.0, -35.0], [35.0, -35.0], [0.0, 35.0]]}),
+            serde_json::json!({"type": "zone_add", "name": "North field",
+                "points": [[-5.0, -30.0], [5.0, -30.0], [5.0, -20.0]]}),
+        ] {
+            map.execute(&serde_json::from_value(command).unwrap())
+                .unwrap();
+        }
+        // The unit, and which of the exported axes is the map's z, with its sign.
+        for (format, unit, south, sign) in [
+            (Format::Unity, 1.0, "z", -1.0),
+            (Format::Unreal, 100.0, "y", 1.0),
+        ] {
+            let files = files(&map, format, 129);
+            let manifest: Value = serde_json::from_slice(&files["manifest.json"]).unwrap();
+            let at = |p: &Value| [number(&p["x"]) / unit, sign * number(&p[south]) / unit];
+
+            let road = &manifest["roads"][0];
+            assert_eq!(number(&road["width"]), 9.75 * unit);
+            assert_eq!(
+                (&road["lanes_forward"], &road["closed"]),
+                (&2.into(), &false.into())
+            );
+            let points = road["points"].as_array().unwrap();
+            assert_eq!(at(&points[0]), [-30.0, 20.0]);
+            assert_eq!(at(&points[points.len() - 1]), [30.0, 20.0]);
+
+            let grid = &manifest["surfaces"];
+            let bytes = &files["terrain/surfaces.r8"];
+            let columns = number(&grid["columns"]) as usize;
+            assert_eq!(bytes.len(), columns * number(&grid["rows"]) as usize);
+            let first = at(&grid["first"]);
+            let name = |x: f64, z: f64| {
+                let [column, row] = [x - first[0], z - first[1]].map(|v| v as usize);
+                let index = usize::from(bytes[row * columns + column]);
+                grid["names"][index].as_str().unwrap()
+            };
+            assert_eq!(name(-20.0, 20.0), "mud");
+            assert_eq!(name(8.0, -14.0), "slippery");
+            assert_eq!(name(-10.0, 0.0), "");
+
+            assert_eq!(at(&manifest["start"]["position"]), [-20.0, 30.0]);
+            // East is +X in both; Unity looks along +Z at yaw 0 and Unreal along +X.
+            let east = if format == Format::Unity { 90.0 } else { 0.0 };
+            assert_eq!(number(&manifest["start"]["yaw"]), east);
+            assert_eq!(at(&manifest["bounds"]["points"][2]), [0.0, 35.0]);
+            assert_eq!(manifest["zones"][0]["name"], "North field");
+            assert_eq!(at(&manifest["zones"][0]["points"][2]), [5.0, -20.0]);
+
+            let painted = files
+                .iter()
+                .filter(|(name, _)| name.contains("road-network"))
+                .any(|(_, glb)| String::from_utf8_lossy(glb).contains("surface-mud"));
+            assert!(painted);
+        }
+        let unreal = files(&map, Format::Unreal, 129);
+        assert!(unreal.contains_key("terrain/weight_mud.png"));
+        assert!(unreal.contains_key("terrain/weight_slippery.png"));
+    }
+
     /// Sample points that tell north from south and east from west: the hill, its mirror images,
     /// the house and open ground.
     const PROBES: [[i32; 2]; 6] = [[30, -20], [-30, -20], [30, 20], [-20, 30], [0, 0], [17, -9]];

@@ -1,4 +1,5 @@
-"""Imports an AtlasCraft export into the open Unreal level: terrain, roads, objects and water.
+"""Imports an AtlasCraft export into the open Unreal level: terrain, roads, objects and water, the
+player start and invisible walls along the bounds of the map.
 
 Run it from the editor (Tools > Execute Python Script) with the Python Editor Script Plugin
 enabled, or from another script:
@@ -22,11 +23,16 @@ import unreal
 
 DESTINATION = "/Game/AtlasCraft"
 TAG = "AtlasCraft"
-VERSION = 2
+VERSION = 3
 # Models used at least this often become one actor with instances instead of an actor each.
 INSTANCED_FROM = 8
 # Largest difference in centimetres between the heights of the export and of the Landscape.
 HEIGHT_TOLERANCE = 5.0
+# Room in centimetres between the ground and the middle of a player start.
+START_CLEARANCE = 100.0
+# Thickness of the walls along the bounds, and how far they reach over the highest ground.
+WALL_THICKNESS = 200.0
+WALL_HEADROOM = 20000.0
 
 
 def vector(value):
@@ -151,18 +157,72 @@ def place_instanced(actors, asset, meshes, instances):
             raise RuntimeError("Not every instance of {} was added.".format(asset["id"]))
 
 
+# Start and bounds
+
+
+def place_start(actors, start):
+    location = vector(start["position"])
+    location.z += START_CLEARANCE
+    actor = actors.spawn_actor_from_class(
+        unreal.PlayerStart, location, unreal.Rotator(roll=0.0, pitch=0.0, yaw=start["yaw"])
+    )
+    mark(actor, "Start", "start")
+
+
+def place_bounds(actors, bounds, landscape):
+    """An invisible wall along every side of the bounds, from below the ground to high above it."""
+    cube = unreal.load_asset("/Engine/BasicShapes/Cube")
+    reach = landscape["scale"]["z"] * 256.0
+    low = landscape["location"]["z"] - reach
+    high = landscape["location"]["z"] + reach + WALL_HEADROOM
+    corners = [(point["x"], point["y"]) for point in bounds["points"]]
+    sides = list(zip(corners, corners[1:] + corners[:1]))
+    # The walls stand outside the outline, whichever way round it was drawn.
+    outside = 1.0 if sum(a[0] * b[1] - b[0] * a[1] for a, b in sides) > 0.0 else -1.0
+    for number, (a, b) in enumerate(sides):
+        along = (b[0] - a[0], b[1] - a[1])
+        length = math.hypot(*along)
+        out = (along[1] / length * outside, -along[0] / length * outside)
+        actor = actors.spawn_actor_from_class(
+            unreal.StaticMeshActor,
+            unreal.Vector(
+                (a[0] + b[0] + out[0] * WALL_THICKNESS) / 2.0,
+                (a[1] + b[1] + out[1] * WALL_THICKNESS) / 2.0,
+                (low + high) / 2.0,
+            ),
+            unreal.Rotator(roll=0.0, pitch=0.0, yaw=math.degrees(math.atan2(along[1], along[0]))),
+        )
+        # Long enough to close the corners; the cube has sides of 100 cm.
+        actor.set_actor_scale3d(
+            unreal.Vector(
+                (length + 2.0 * WALL_THICKNESS) / 100.0,
+                WALL_THICKNESS / 100.0,
+                (high - low) / 100.0,
+            )
+        )
+        component = actor.static_mesh_component
+        component.set_static_mesh(cube)
+        component.set_collision_profile_name("InvisibleWall")
+        component.set_editor_property("cast_shadow", False)
+        actor.set_actor_hidden_in_game(True)
+        mark(actor, "Bounds_{}".format(number), "bounds")
+
+
 # Terrain
 
 
 def layer_material(landscape, destination):
     """A plain material that shows the painted layers in the colours of the editor."""
     path = destination + "/M_Landscape"
-    if unreal.EditorAssetLibrary.does_asset_exist(path):
-        return unreal.load_asset(path)
-    material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
-        "M_Landscape", destination, unreal.Material, unreal.MaterialFactoryNew()
-    )
     editing = unreal.MaterialEditingLibrary
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        # Made again, because the map may have other layers than last time.
+        material = unreal.load_asset(path)
+        editing.delete_all_material_expressions(material)
+    else:
+        material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+            "M_Landscape", destination, unreal.Material, unreal.MaterialFactoryNew()
+        )
     blend = editing.create_material_expression(
         material, unreal.MaterialExpressionLandscapeLayerBlend, -400, 0
     )
@@ -301,6 +361,10 @@ def import_map(folder, destination=DESTINATION, landscape_material=None):
         else:
             for instance in instances:
                 place(actors, assets[name], models[name], instance)
+    if "start" in manifest:
+        place_start(actors, manifest["start"])
+    if "bounds" in manifest:
+        place_bounds(actors, manifest["bounds"], manifest["landscape"])
     if hasattr(unreal, "LandscapeEditorSubsystem"):
         create_landscape(folder, manifest["landscape"], destination, landscape_material)
     else:
