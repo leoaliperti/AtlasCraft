@@ -8,6 +8,7 @@ pub mod conform;
 mod geom;
 pub mod graph;
 pub mod junction;
+pub mod lines;
 pub mod mesh;
 mod paths;
 pub mod profile;
